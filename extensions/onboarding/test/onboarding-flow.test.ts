@@ -248,12 +248,13 @@ it("starts the first branch on Get ready's model and thinking level, not on the 
       await (await server.harness.conversation(branch, context))!.agent(context),
     ).toMatchObject(chosen)
     expect(await server.harness.snapshot(Family, branch, context)).toEqual({ name: 'default' })
-    // What it ran on, from its answer rather than its configuration.
-    const ran = (
-      await (await server.harness.conversation(branch, context))!.context(context)
-    ).entries
-      .flatMap((entry) => entry.model ?? [])
-      .find((message) => message.role === 'assistant')
+    // What it ran on, from its answer rather than its configuration; the branch may answer after @ultimate is idle.
+    const answered = async () =>
+      (await (await server.harness.conversation(branch, context))!.context(context)).entries
+        .flatMap((entry) => entry.model ?? [])
+        .find((message) => message.role === 'assistant')
+    await until(async () => (await answered()) !== undefined)
+    const ran = await answered()
     expect(ran).toMatchObject({ model: 'chosen', thinkingLevel: 'high' })
   } finally {
     await server.close()

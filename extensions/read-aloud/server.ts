@@ -3,15 +3,19 @@ import { defineExtension } from '@earendil-works/pi-durable'
 import type { ExtensionHost } from '../../server/extensions.ts'
 import { implementAction } from '../../lib/actions.ts'
 import { openaiSecretOrNonOAuthKey } from '../../lib/openai.ts'
+import { secretsAuthContext } from '../../lib/secrets.ts'
 import { ConversationsApi } from '../conversations/api.ts'
+import { ReadAloudApi } from './api.ts'
+import { geminiSpeech } from './gemini-voice.ts'
 import { createRealtimeVoice } from './openai-voice.ts'
 import { PrepareAction, SpeakAction, SpeechStatusAction } from './refs.ts'
-import type { OpenAiVoice } from './refs.ts'
+import type { GeminiVoice, ServerVoice } from './refs.ts'
 import { plainSpeech, sections, words } from './text.shared.ts'
-import { MAX_SPOKEN, VOICES } from './voices.shared.ts'
+import { GEMINI_VOICES, MAX_SPOKEN, VOICES } from './voices.shared.ts'
 
 const REWRITE_TIMEOUT_MS = 30_000
 const SPEAK_TIMEOUT_MS = 20_000
+const GEMINI_MS_PER_CHARACTER = 100
 const MAX_TEXT = 100_000
 const CACHED_SECTIONS = 200
 
@@ -67,11 +71,54 @@ const realtimeVoice = (host: ExtensionHost) => {
   return made
 }
 
+const GEMINI_SECRET = 'GEMINI_API_KEY'
+const geminiKey = (host: ExtensionHost) => secretsAuthContext(host.userHome).env(GEMINI_SECRET)
+
+function voiceOf(value: unknown) {
+  const voice = [...VOICES, ...GEMINI_VOICES].find((known) => known === value)
+  if (!voice) throw new Error(`Unknown voice: ${String(value)}`)
+  return voice
+}
+
+const isGemini = (voice: ServerVoice): voice is GeminiVoice =>
+  GEMINI_VOICES.some((known) => known === voice)
+
+async function speak(host: ExtensionHost, text: string, voice: ServerVoice, signal: AbortSignal) {
+  if (isGemini(voice)) {
+    const key = await geminiKey(host)
+    signal.throwIfAborted()
+    return key ? geminiSpeech(key, text, voice, signal) : undefined
+  }
+  const key = await openaiSecretOrNonOAuthKey(host, signal)
+  signal.throwIfAborted()
+  return key ? realtimeVoice(host).speak(key, text, voice, signal) : undefined
+}
+
+function wav(pcm: Buffer) {
+  const header = Buffer.alloc(44)
+  header.write('RIFF', 0)
+  header.writeUInt32LE(36 + pcm.length, 4)
+  header.write('WAVEfmt ', 8)
+  header.writeUInt32LE(16, 16)
+  header.writeUInt16LE(1, 20)
+  header.writeUInt16LE(1, 22)
+  header.writeUInt32LE(24000, 24)
+  header.writeUInt32LE(48000, 28)
+  header.writeUInt16LE(2, 32)
+  header.writeUInt16LE(16, 34)
+  header.write('data', 36)
+  header.writeUInt32LE(pcm.length, 40)
+  return Buffer.concat([header, pcm])
+}
+
 const unwrap = <T extends object>(args: unknown) =>
   (args && typeof args === 'object' && !Array.isArray(args) ? args : {}) as Partial<T>
 
 export default function readAloud(host: ExtensionHost) {
   host.need(ConversationsApi)
+  host.implement(ReadAloudApi, {
+    speak: (text, voice, signal) => speak(host, text, voiceOf(voice), signal),
+  })
   return defineExtension({ name: 'read-aloud' })
 }
 
@@ -94,22 +141,34 @@ export const actions = {
     return { sections: parts.length, spoken }
   }),
   speak: implementAction(SpeakAction, async (args, { host, signal }) => {
-    const { voice, text } = unwrap<{ voice: unknown; text: unknown }>(args)
-    if (!VOICES.includes(voice as OpenAiVoice)) throw new Error(`Unknown voice: ${String(voice)}`)
-    if (
-      text !== undefined &&
-      (typeof text !== 'string' || !text.trim() || text.length > MAX_SPOKEN)
+    const { voice: selection, text } = unwrap<{ voice: unknown; text: unknown }>(args)
+    const voice = voiceOf(selection)
+    const deadline =
+      typeof text === 'string' && isGemini(voice)
+        ? Math.max(SPEAK_TIMEOUT_MS, text.length * GEMINI_MS_PER_CHARACTER)
+        : SPEAK_TIMEOUT_MS
+    const bounded = AbortSignal.any([signal, AbortSignal.timeout(deadline)])
+    if (text === undefined) {
+      if (isGemini(voice)) return {}
+      const key = await openaiSecretOrNonOAuthKey(host, bounded)
+      if (key) {
+        await realtimeVoice(host).connect(key, bounded)
+        return {}
+      }
+    } else {
+      if (typeof text !== 'string' || !text.trim() || text.length > MAX_SPOKEN)
+        throw new Error(`Expected text of at most ${MAX_SPOKEN} characters`)
+      const pcm = await speak(host, text, voice, bounded)
+      if (pcm) return { audio: wav(pcm).toString('base64') }
+    }
+    throw new Error(
+      isGemini(voice)
+        ? `Gemini voice needs ${GEMINI_SECRET} in ⌘K → Secrets`
+        : 'OpenAI voice needs OPENAI_API_KEY in ⌘K → Secrets',
     )
-      throw new Error(`Expected text of at most ${MAX_SPOKEN} characters`)
-    const key = await openaiSecretOrNonOAuthKey(host, signal)
-    if (!key) throw new Error('OpenAI voice needs OPENAI_API_KEY in ⌘K → Secrets')
-    const realtime = realtimeVoice(host)
-    const bounded = AbortSignal.any([signal, AbortSignal.timeout(SPEAK_TIMEOUT_MS)])
-    if (text === undefined) return await realtime.connect(key, bounded).then(() => ({}))
-    const wav = await realtime.speak(key, text, voice as OpenAiVoice, bounded)
-    return { audio: wav.toString('base64') }
   }),
   status: implementAction(SpeechStatusAction, async (_args, { host, signal }) => ({
     openai: !!(await openaiSecretOrNonOAuthKey(host, signal)),
+    gemini: !!(await geminiKey(host)),
   })),
 }

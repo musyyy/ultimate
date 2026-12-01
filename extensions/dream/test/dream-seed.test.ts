@@ -1,10 +1,10 @@
 import type { Tx, ConversationId } from '@earendil-works/pi-durable'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import type { JsonValue } from '@earendil-works/chord/json'
 import { fauxProvider } from '@earendil-works/pi-ai/providers/faux'
 import { configure, ROOT_CONVERSATION_ID } from '@earendil-works/pi-durable'
 import { afterEach, expect, it, vi } from 'vitest'
-import { requestChapter } from '../../../lib/chapters.ts'
+import { prepareChapterRequest } from '../../../lib/chapters.ts'
 import { writeJson } from '../../../lib/json-file.ts'
 import { context, prepareHarness } from '../../../server/harness.ts'
 import type { OpenHost } from '../../../server/harness.ts'
@@ -22,7 +22,14 @@ import dream, { Next } from '../server.ts'
 import { applySeed, buildSeed, SeedState, writeSeed } from '../seed.ts'
 import { CloudApi } from '../../cloud/api.ts'
 import type { CloudService, LastBackup } from '../../cloud/api.ts'
-import { apis, openers, temp, until, eventHost } from '../../../test/helpers.ts'
+import {
+  apis,
+  openers,
+  temp,
+  until,
+  eventHost,
+  createTestExtensionHost,
+} from '../../../test/helpers.ts'
 
 const openedHosts: OpenHost[] = []
 afterEach(async () => {
@@ -56,7 +63,7 @@ async function fixture({ todos = true } = {}) {
         ]
       : result
   })
-  const host = {
+  const host = createTestExtensionHost({
     ...prepared,
     get chapter() {
       return prepared.chapter
@@ -93,7 +100,7 @@ async function fixture({ todos = true } = {}) {
         }, context),
     }),
     invoke,
-  } as unknown as ExtensionHost
+  })
   prepared.registry.install(automations(host))
   if (todos) prepared.registry.install(todosExtension(host))
   prepared.registry.install(dream(host))
@@ -174,7 +181,17 @@ async function fixture({ todos = true } = {}) {
             at: 1,
             reply: true,
             state,
-            questions: [{ text: `Choose ${id}?`, kind: 'confirm' }],
+            questions: [
+              { text: `Choose ${id}?`, kind: 'confirm' },
+              {
+                text: `Which ${id}?`,
+                kind: 'choice',
+                options: [
+                  { key: 'a', label: 'Keep', detail: 'Stays as is.' },
+                  { key: 'b', label: 'Drop', recommended: true },
+                ],
+              },
+            ],
           })
         }
         // Open, asking no questions of its own: the message itself is the question.
@@ -218,7 +235,7 @@ it('carries the seed into a fresh chapter once, including user memory, the hando
   expect(seed.counts).toEqual({
     memories: 3,
     todos: 1,
-    questions: 2,
+    questions: 3,
     automations: 1,
     scripts: 2,
   })
@@ -229,6 +246,14 @@ it('carries the seed into a fresh chapter once, including user memory, the hando
   })
   expect(seed.questions).toEqual([
     { text: 'Choose 100?', ref: '#100' },
+    {
+      text: 'Which 100?',
+      ref: '#100',
+      options: [
+        { key: 'a', label: 'Keep' },
+        { key: 'b', label: 'Drop', recommended: true },
+      ],
+    },
     { text: 'Question 103', ref: '#103' },
   ])
   expect(seed.todos).toEqual([{ text: 'Keep this', owner: 'ultimate' }])
@@ -237,7 +262,7 @@ it('carries the seed into a fresh chapter once, including user memory, the hando
   ])
   await writeSeed(join(f.home, 'chapters', 'fresh-roots'), seed)
   await f.close()
-  await requestChapter(f.home, 'fresh-roots')
+  await prepareChapterRequest(f.home, 'fresh-roots')()
   await f.open()
   const contents = async () => ({
     memory: (await f.harness.snapshot(
@@ -255,13 +280,17 @@ it('carries the seed into a fresh chapter once, including user memory, the hando
   expect(after.todos.items.map(({ text, owner }) => ({ text, owner }))).toEqual([
     { text: 'Keep this', owner: 'ultimate' },
     { text: 'Open question (the-beginning#100): Choose 100?', owner: 'user' },
+    {
+      text: 'Open question (the-beginning#100): Which 100? · options: a) Keep; b) Drop (recommended)',
+      owner: 'user',
+    },
     { text: 'Open question (the-beginning#103): Question 103', owner: 'user' },
     {
-      text: 'Recreate script A1 (Watch it): Watch the build · prompt: Summarise',
+      text: `Recreate script A1 (Watch it): Watch the build · prompt: Summarise · tested run file and state: ${join(f.home, '.ultimate/automations', basename(f.home), 'A1')}/run and state/`,
       owner: 'ultimate',
     },
   ])
-  expect(after.todos.next).toBe(5)
+  expect(after.todos.next).toBe(6)
   expect(after.seed.applied).toBeGreaterThan(0)
   expect(after.seed.automations).toEqual(['Daily'])
   const chapterEntries = async () => {
@@ -288,7 +317,7 @@ it('carries the seed into a fresh chapter once, including user memory, the hando
   expect(JSON.stringify(entry.model)).toContain(PREPARED.handoff)
   expect(JSON.stringify(entry.model)).toContain('continue that work')
   expect(JSON.stringify(entry.model)).toContain(
-    '3 memories, 1 todos, 2 questions, 1 automations, 2 scripts',
+    '3 memories, 1 todos, 3 questions, 1 automations, 2 scripts',
   )
   // Simulate the crash window: creation committed but dream did not record its automation receipt.
   await f.harness.commit(async (tx) => {
@@ -338,7 +367,7 @@ it.each(['on', 'off'] as const)(
     f.cloud({ status: async () => status, backup, lastBackup: async () => last })
     await writeSeed(join(f.home, 'chapters', 'fresh-roots'), seed)
     await f.close()
-    await requestChapter(f.home, 'fresh-roots')
+    await prepareChapterRequest(f.home, 'fresh-roots')()
     await f.open()
     if (status === 'on') await until(() => last !== undefined)
     // A facet reload and a later restart open the chapter again: its backup is recorded, so none follows.
@@ -417,7 +446,7 @@ it('carries event and standing context triggers, but leaves numeric context targ
   })
   await writeSeed(join(f.home, 'chapters', 'triggers'), seed)
   await f.close()
-  await requestChapter(f.home, 'triggers')
+  await prepareChapterRequest(f.home, 'triggers')()
   await f.open()
   await applySeed(f.host)
   const carried = await automationActions.list(null, { host: f.host } as ActionContext)
@@ -499,10 +528,10 @@ it('seeds a chapter without the optional to-dos extension', async () => {
   await f.source()
   const seed = await buildSeed(f.host, PREPARED)
   expect(seed.todos).toEqual([])
-  expect(seed.questions).toHaveLength(2)
+  expect(seed.questions).toHaveLength(3)
   await writeSeed(join(f.home, 'chapters', 'without-todos'), seed)
   await f.close()
-  await requestChapter(f.home, 'without-todos')
+  await prepareChapterRequest(f.home, 'without-todos')()
   await f.open()
   const memory = f.host.doc('lineage.memory')!
   expect((await f.harness.snapshot(memory, ROOT_CONVERSATION_ID, context))!.memories).toEqual(

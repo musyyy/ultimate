@@ -135,6 +135,12 @@ export function diagnose(error: string, assistant?: AssistantMessage) {
       hint: `${missing[1] ?? missing[2]} has no login here. Log in again (⌘K → Log in to a provider), or message the conversation: its next run switches to a model that has one`,
       temporary: false,
     }
+  // Pi upstream: @earendil-works/pi-claude-code@0.1.0 src/claude-cli.ts (patched) names a failed replay rewrite.
+  if (error.startsWith('Claude Code request rewrite failed: '))
+    return {
+      hint: 'This history does not map onto Claude Code’s request, so every retry fails the same way; switch this conversation to another model or hand its work to a fresh branch, and report the mismatch',
+      temporary: false,
+    }
   const provider = /OAuth refresh failed for ([\w-]+)/i.exec(error)?.[1] ?? assistant?.provider
   if (/OAuth refresh failed|invalid_grant/i.test(error))
     return {
@@ -173,11 +179,20 @@ async function retriesBefore(tx: Tx, recipient: ConversationId, runInputs: Submi
 type Generation = TaskRecord<JsonValue, JsonValue, JsonValue>
 const sharedOrderTaskEntryBoundary = (id: Generation['id']) => parseEntryId(Number(id))
 
-function advanceCompletedPrefixWatermark(receipts: { highWater?: number }, tasks: Generation[]) {
+type ReceiptsDocState = { highWater?: number; tasks: Record<string, true> }
+
+function pruneReceipts(receipts: ReceiptsDocState) {
+  if (receipts.highWater === undefined) return
+  for (const id of Object.keys(receipts.tasks))
+    if (Number(id) <= receipts.highWater) delete receipts.tasks[id]
+}
+
+function advanceCompletedPrefixWatermark(receipts: ReceiptsDocState, tasks: Generation[]) {
   for (const task of tasks) {
     if (task.state.status !== 'terminal') break
     receipts.highWater = task.id
   }
+  pruneReceipts(receipts)
 }
 
 async function details(tx: Tx, metadata: ExtensionHost['metadata'], task: Generation) {
@@ -407,7 +422,11 @@ export default function watchdog(host: ExtensionHost) {
         runInputs.some((input) => {
           const match = /^board:(\d+)$/.exec(input.requestId ?? '')
           return (
-            match && messages.some((message) => message.id === Number(match[1]) && message.reply)
+            match &&
+            messages.some(
+              (message) =>
+                message.id === Number(match[1]) && message.reply && message.from !== 'user',
+            )
           )
         })
       )
@@ -511,6 +530,7 @@ export default function watchdog(host: ExtensionHost) {
         } while (cursor)
         receipts.highWater =
           oldestUnfinishedTaskId === Infinity ? newest : oldestUnfinishedTaskId - 1
+        pruneReceipts(receipts)
         return []
       }
       const all = []

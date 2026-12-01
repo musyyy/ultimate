@@ -1,7 +1,7 @@
 import type { ConversationId } from '@earendil-works/pi-durable'
 import { randomUUID } from 'node:crypto'
 import { readFile, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import type { Context } from '@earendil-works/chord/context'
 import { BACKGROUND_CONTEXT, withCancel } from '@earendil-works/chord/context'
@@ -40,19 +40,69 @@ import {
 } from './refs.ts'
 import { Concluded, ConversationsApi } from '../conversations/api.ts'
 import { defineEffect } from '../../lib/effect.ts'
+import { BackgroundGroups } from './api.ts'
 import {
-  BackgroundGroups,
   dropHostNodeEnv,
+  forgetCommand,
+  forgetStarted,
   logTail,
   recordStarted,
   startBackground,
   type Started,
+  startedByThisProcess,
   stopStarted,
   sweepEarlierProcesses,
+  type Swept,
   takeStarted,
 } from './background.ts'
 import { checkpointEvery } from '../../shared/checkpoint.ts'
 import { inProcess } from '../../lib/errors.shared.ts'
+import { getOrThrow } from '@earendil-works/pi-durable/env'
+import { bashRefusal, readRefusal } from './refusals.ts'
+import { createsExtension, skillHints, SkillHints } from './skill-hints.ts'
+
+const homesOf = (userHome: string) => [...new Set([userHome, homedir()])]
+
+function refusingSecretReads(
+  read: ReturnType<typeof createReadTool>,
+  userHome: string,
+  recordRead: ReturnType<typeof skillHints>['read'],
+) {
+  return defineTool({
+    ...read,
+    async execute(args, api, context) {
+      if (!api.env) throw new Error('No execution environment is configured')
+      const opened = getOrThrow(await api.env.absolutePath(args.path.replace(/^@/, ''), context))
+      const refused = readRefusal(opened, homesOf(userHome))
+      if (refused) throw new Error(refused)
+      const result = await read.execute(args, api, context)
+      if (!result.kind && !result.isError) await recordRead(opened, api, context)
+      return result
+    },
+  })
+}
+
+function withEditAdvice(
+  edit: ReturnType<typeof createEditTool>,
+  hints: ReturnType<typeof skillHints>,
+) {
+  return defineTool({
+    ...edit,
+    async execute(args, api, context) {
+      try {
+        const result = await edit.execute(args, api, context)
+        return hints.afterChange(result, args.path, false, api, context)
+      } catch (error) {
+        if (error instanceof Error && error.message.startsWith('Could not find'))
+          throw new Error(
+            `${error.message} Read that region of the file again and copy oldText from it before retrying.`,
+            { cause: error },
+          )
+        throw error
+      }
+    },
+  })
+}
 
 function defaultBashTimeout() {
   const seconds = Number(process.env.ULTIMATE_BASH_TIMEOUT ?? 600)
@@ -114,7 +164,7 @@ const DurableCancellations = defineDoc<{ calls: Record<string, number> }>({
   fork: 'initial',
   initial: () => ({ calls: {} }),
 })
-export const docs = [DurableCancellations, BackgroundGroups]
+export const docs = [DurableCancellations, BackgroundGroups, SkillHints]
 
 async function untilStopped(
   run: (context: Context) => Promise<ToolExecutionResult | ToolPark>,
@@ -259,9 +309,28 @@ async function madeCommits(path: string, conversation: ConversationId) {
 export default function codingTools(
   host: Pick<
     ExtensionHost,
-    'emit' | 'harness' | 'home' | 'images' | 'need' | 'notice' | 'onOpen' | 'react'
+    | 'emit'
+    | 'harness'
+    | 'home'
+    | 'userHome'
+    | 'images'
+    | 'need'
+    | 'notice'
+    | 'onOpen'
+    | 'react'
+    | 'skills'
   >,
 ) {
+  const hints = skillHints(host.skills)
+  const write = createWriteTool()
+  const advisedWrite = defineTool({
+    ...write,
+    async execute(args, api, context) {
+      const newExtension = await createsExtension(args.path, api, context)
+      const result = await write.execute(args, api, context)
+      return hints.afterChange(result, args.path, newExtension, api, context)
+    },
+  })
   const concludedWithOwners = async (tx: Tx, conversation: ConversationId) => {
     const ended = await host.need(ConversationsApi).concludedIn(tx)
     for (let id: ConversationId | undefined = conversation; id !== undefined;) {
@@ -282,23 +351,49 @@ export default function codingTools(
     const handle = await harness.conversation(conversation, BACKGROUND_CONTEXT)
     if (!handle) return
     await harness.commit(async (tx) => {
+      if (!(await concludedWithOwners(tx, conversation)))
+        await handle.admit(tx, {
+          type: 'input',
+          requestId: `background-ended:${name}`,
+          whenBusy: 'steer',
+          entry: {
+            kind: BackgroundEndedEntry.kind,
+            data: { command, pgid, exitCode, signal, log, tail },
+          },
+          content,
+        })
+      await forgetStarted(tx, (other) => other !== name)
+    }, BACKGROUND_CONTEXT)
+    await forgetCommand(host.home, { conversation, name })
+  }
+  const reportRestart = async ({ conversation, name, pgid, command, log }: Swept) => {
+    const tail = await logTail(log)
+    const harness = host.harness()
+    const handle = await harness.conversation(conversation, BACKGROUND_CONTEXT)
+    if (!handle) return
+    const group = pgid === null ? 'Background process group' : `Background process group ${pgid}`
+    await harness.commit(async (tx) => {
       if (await concludedWithOwners(tx, conversation)) return
-      await handle.submit(tx, {
+      await handle.admit(tx, {
         type: 'input',
         requestId: `background-ended:${name}`,
         whenBusy: 'steer',
         entry: {
           kind: BackgroundEndedEntry.kind,
-          data: { command, pgid, exitCode, signal, log, tail },
+          data: { command, pgid: pgid ?? 0, exitCode: null, signal: 'restart', log, tail },
         },
-        content,
+        content: `${group} was stopped when Ultimate restarted: ${command}. Log: ${log}. Rerun it if you still need it.`,
       })
     }, BACKGROUND_CONTEXT)
   }
   host.onOpen(() =>
-    sweepEarlierProcesses(host.home).catch((error: unknown) =>
-      host.notice(`Stopping background processes an earlier Ultimate left: ${String(error)}`),
-    ),
+    sweepEarlierProcesses(host.home, startedByThisProcess, reportRestart)
+      .then(() =>
+        host.harness().commit((tx) => forgetStarted(tx, startedByThisProcess), BACKGROUND_CONTEXT),
+      )
+      .catch((error: unknown) =>
+        host.notice(`Stopping background processes an earlier Ultimate left: ${String(error)}`),
+      ),
   )
   const StopBackground = defineEffect<{ groups: Started[] }, null>(
     'coding-tools.stop-background',
@@ -313,8 +408,7 @@ export default function codingTools(
         )
     },
   )
-  host.react('stop-background', [BackgroundStarted, Concluded], async (tx, event) => {
-    if (BackgroundStarted.is(event)) return recordStarted(tx, event.data)
+  host.react('stop-background', [Concluded], async (tx, event) => {
     if (!Concluded.is(event)) return
     const groups = await takeStarted(tx, event.data.conversations)
     if (!groups.length) return
@@ -346,7 +440,7 @@ export default function codingTools(
     background: opt(
       bool({
         description:
-          'For servers, test runs and other long-running processes: start the command in its own process group and return at once with the group id, a log file of its output and the command that stops it. Do not add & yourself. When it ends, its exit code and the last lines of its log arrive as a new input that wakes you: do not poll or sleep on the log to wait for it. Ultimate stops it when this conversation concludes or Ultimate restarts.',
+          'For servers and other long-running processes: start the command in its own process group and return at once with the group id, a log file of its output and the command that stops it. Do not add & yourself. When it ends, its exit code and the last lines of its log arrive as a new input that wakes you: do not poll or sleep on the log to wait for it. Ultimate stops it when this conversation concludes or Ultimate restarts.',
       }),
     ),
   })
@@ -354,6 +448,12 @@ export default function codingTools(
     ...shell,
     parameters,
     async execute({ interruptible, background, ...args }, api, context) {
+      const refused = bashRefusal(
+        args.command,
+        { interruptible, background },
+        homesOf(host.userHome),
+      )
+      if (refused) throw new Error(refused)
       if (background) {
         if (!api.env) throw new Error('No execution environment is configured')
         const { pgid, log, started, stop, exited } = await startBackground(
@@ -366,6 +466,7 @@ export default function codingTools(
         const concluded = await api
           .commit(async (tx) => {
             if (await concludedWithOwners(tx, api.conversationId)) return true
+            await recordStarted(tx, started)
             await host.emit(tx, BackgroundStarted, started)
             return false
           }, context)
@@ -391,7 +492,7 @@ export default function codingTools(
               host.notice(`Reporting the end of background group ${pgid}: ${String(error)}`),
             ),
         )
-        const output = `Started in the background as process group ${pgid}.\nOutput: ${log}\nStop it with: kill -- -${pgid}`
+        const output = `Started in the background as process group ${pgid}.\nOutput: ${log}\nStop it with: kill -- -${pgid}\nDo not poll it: end your turn, its exit wakes you.`
         return {
           output: [{ type: 'text', text: output }],
           structuredOutput: { output, truncated: false, exitCode: 0 },
@@ -407,7 +508,11 @@ export default function codingTools(
         commandPrefix: dropHostNodeEnv,
         prepare: (execution) => prepareBash(execution, api, invocationLog),
       })
-      const run = (command: Context) => call.execute(args, api, command)
+      const run = async (command: Context) => {
+        const result = await call.execute(args, api, command)
+        if (!result.kind && !result.isError) await hints.bash(args.command, api, command)
+        return result
+      }
       try {
         return await untilStopped(run, api, interruptible, context)
       } finally {
@@ -427,9 +532,9 @@ export default function codingTools(
     name: 'coding-tools',
     tasks: [StopBackground],
     tools: [
-      createReadTool({ images: host.images }),
-      createWriteTool(),
-      createEditTool(),
+      refusingSecretReads(createReadTool({ images: host.images }), host.userHome, hints.read),
+      { ...advisedWrite, callers: ['model'] },
+      { ...withEditAdvice(createEditTool(), hints), callers: ['model'] },
       tracedBashTool,
     ] as ToolRegistration[],
     wraps: [

@@ -35,7 +35,7 @@ import {
 import type { GithubRepo } from './refs.ts'
 import { githubRepo, readGithubRepo } from '../../lib/project-identity.ts'
 import { sweepChecks } from './lander.ts'
-import { landingPending, pendingLandingCards, Workspaces, workspaces } from './workspaces.ts'
+import { landingPending, Workspaces, workspaces } from './workspaces.ts'
 import { rebuiltOnOpen } from '../../lib/errors.shared.ts'
 export const order = -200
 export const docs = [Workspaces]
@@ -143,7 +143,6 @@ export default function workspaceExtension(host: ExtensionHost) {
     git,
     doc: Workspaces,
     landingPending,
-    pendingLandingCards,
     setupGit: () => setupGit(host),
   })
   host.implement(Release, { release: (ids, caller) => service.release(ids, caller) })
@@ -199,10 +198,14 @@ export default function workspaceExtension(host: ExtensionHost) {
     hooks: [
       hook(ToolTask, {
         beforeTool: async (call, api, caller) => {
-          const reportsWithoutTouchingCheckout = call.name === 'message'
+          const reportsWithoutTouchingCheckout = call.name === 'message' || call.name === 'ask'
           if (reportsWithoutTouchingCheckout) return undefined
           const reason = await service.unavailable(api.conversationId, caller)
-          return reason ? { block: `${reason}. \`message\` still works, to report it.` } : undefined
+          return reason
+            ? {
+                block: `${reason}. Report it in your final answer, or with \`message\` or \`ask\`.`,
+              }
+            : undefined
         },
       }),
       hook(GenerationTask, {
@@ -217,6 +220,7 @@ export default function workspaceExtension(host: ExtensionHost) {
     tools: [
       defineTool({
         name: 'workspace',
+        executionMode: 'sequential',
         description:
           'Inspect your workspace and source tips, or submit your clean, verified tip to the lander (submit requires divergence from the original request).',
         parameters: obj({

@@ -9,6 +9,7 @@ import { identify } from '../lib/process-group.ts'
 import { join } from 'node:path'
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context'
 import type { FauxProviderHandle } from '@earendil-works/pi-ai/providers/faux'
+import { startPiOtel } from './pi-otel.ts'
 import { ModelRuntime, SettingsManager } from '@earendil-works/pi-coding-agent'
 import { AgentDoc, createRegistry, defineDoc, Harness } from '@earendil-works/pi-durable'
 import type { JsonValue } from '@earendil-works/chord/json'
@@ -22,7 +23,8 @@ import { projectSkills } from './skills.ts'
 import { writeProject } from './project.ts'
 import { projectName, projectSettings } from '../lib/project-setup.ts'
 import { requestSwap } from './supervisor-protocol.ts'
-import { activeChapter, finishChapterSwitch } from '../lib/chapters.ts'
+import type { HoldWebForSwap } from './supervisor-protocol.ts'
+import { activeChapter, prepareChapterSwitch } from '../lib/chapters.ts'
 import { defaultAgent } from '../lib/agents.ts'
 import { secretsAuthContext } from '../lib/secrets.ts'
 import type {
@@ -35,6 +37,7 @@ import type {
   Report,
   CompactionPolicy,
   Page,
+  Storage,
   SubmissionQuery,
   SubmissionRecord,
 } from '@earendil-works/pi-durable'
@@ -126,7 +129,7 @@ export interface HostOptions {
   faux?: FauxProviderHandle
   report?: (notice: Notice) => void
 }
-export async function prepareHarness(options: HostOptions) {
+export async function prepareHarness(options: HostOptions, holdWebForSwap?: HoldWebForSwap) {
   const { ultimateRoot } = options
   const projectRoot = await realpath(options.projectRoot ?? ultimateRoot)
   const userHome = options.userHome ?? process.env.ULTIMATE_USER_HOME ?? homedir()
@@ -136,6 +139,15 @@ export async function prepareHarness(options: HostOptions) {
   let chapter = await activeChapter(home)
   const runtime = await ModelRuntime.create({ authContext: secretsAuthContext(userHome) })
   const settings = SettingsManager.create(projectRoot)
+  const otel = await startPiOtel(settings.getGlobalSettings().packages ?? []).catch(
+    (error: unknown) => {
+      options.report?.({
+        level: 'error',
+        message: `OpenTelemetry export is off: ${error instanceof Error ? error.message : String(error)}`,
+      })
+      return undefined
+    },
+  )
   applyHttpProxySettings(settings.getGlobalSettings().httpProxy)
   configureHttpDispatcher(settings.getHttpIdleTimeoutMs())
   const registry = createRegistry()
@@ -189,11 +201,15 @@ export async function prepareHarness(options: HostOptions) {
       if (!active) throw new Error('Harness is not open')
       return active.storage.scanSubmissions(query, limit, cursor, caller)
     },
+    eventStorage(): Pick<Storage, 'findDocument' | 'document' | 'scanEntries'> {
+      if (!active) throw new Error('Harness is not open')
+      return active.storage
+    },
     models: async () => (await listModels(guardedRuntime)).models,
     model: (ref: ModelRef) => guardedRuntime.getModel(ref.provider, ref.modelId),
     skills: (cwd: string) => projectSkills({ ultimateRoot, projectRoot, userHome }, cwd).skills,
     restart: (approved: (generation: number) => Promise<void>) =>
-      requestSwap(approved, builds.current()),
+      requestSwap(approved, builds.current(), holdWebForSwap),
     images: await createNodePhotonImages(),
     ultimateRoot,
     projectRoot,
@@ -208,6 +224,9 @@ export async function prepareHarness(options: HostOptions) {
       return chapter
     },
     callTrace: trace,
+    closeTelemetry: async () => {
+      await otel?.close()
+    },
     modelRuntime: guardedRuntime,
     settings,
     registry,
@@ -239,11 +258,11 @@ export async function prepareHarness(options: HostOptions) {
           projectName(projectRoot, await projectSettings(projectRoot, userHome)),
         )
         if (swappedIn) await backUpChaptersBeforeSwap(home)
-        await finishChapterSwitch(home, async (file) => {
+        const chapterSwitch = await prepareChapterSwitch(home, async (file) => {
           const created = await openNodeSqliteStorage(file)
           await created.close(context)
         })
-        chapter = await activeChapter(home)
+        chapter = chapterSwitch?.chapter ?? (await activeChapter(home))
         storage = await openNodeSqliteStorage(chapter.database)
         harness = await Harness.open(
           storage,
@@ -270,6 +289,7 @@ export async function prepareHarness(options: HostOptions) {
                 ),
             ),
             env: processHelperExecutionEnv,
+            telemetry: otel?.context,
             onReport: (report) =>
               options.report?.({ level: 'error', message: reportMessage(report) }),
             conversationCreated: async (tx, conversation) => {
@@ -297,6 +317,7 @@ export async function prepareHarness(options: HostOptions) {
           } else await tx.doc(UiState, root.id)
           Object.assign(await tx.doc(AgentDoc, root.id), currentDefaultRootAgent)
         }, context)
+        await chapterSwitch?.finish()
         active = { harness, root, storage }
         const openedHarness = harness
         if (resume) openedHarness.resume()

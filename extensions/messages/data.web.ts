@@ -4,9 +4,10 @@ import { waitsOn } from '../../lib/waits.web.ts'
 import type { Wait, WaitFacts } from '../../lib/waits.web.ts'
 import type { EntryRecord, ConversationId } from '@earendil-works/pi-durable'
 import { isOpen, isOwed, openQuestion } from '../../lib/message-state.shared.ts'
-import type { MessagesData, Message, Remote, RemoteProgress } from './refs.ts'
+import type { MessagesData, Message, Remote } from './refs.ts'
 import { MessageEntry, NoteEntry, ReplyEntry } from '../entries/refs.ts'
 import { LanderReportEntry } from '../workspaces/refs.ts'
+import { ASK } from './ask.shared.ts'
 
 export { isOpen, isOwed, openQuestion }
 
@@ -73,30 +74,13 @@ export function conversationState(
   return 'idle'
 }
 
-export function waitLabel(
-  wait: Wait | undefined,
-  primary?: number,
-  primaryWait?: Wait,
-  remote?: RemoteProgress,
-) {
+export function waitLabel(wait: Wait | undefined) {
   if (!wait) return undefined
-  const suffix =
-    remote?.reachable === false
-      ? ' · not running'
-      : remote?.progress
-        ? ` · ${remote.progress.label} ${remote.progress.index}/${remote.progress.total}`
-        : ''
   switch (wait.on) {
     case 'work':
       return 'working'
     case 'user':
       return 'waits on you'
-    case 'agent':
-      return wait.to === primary
-        ? `waits on @ultimate${primaryWait?.on === 'remote' ? ` → ${primaryWait.project}${suffix}` : ''}`
-        : `waits on #${wait.to}`
-    case 'remote':
-      return `waits on ${wait.project}${suffix}`
     case 'timer':
       return `waits on ${wait.name} · ${formatTime(wait.at)}`
   }
@@ -141,6 +125,7 @@ const hiddenUncountedCompactKinds = new Set([
   'board.answered',
   'setup.note',
   'subagents.note',
+  'video.note',
   'questions.asked',
   'questions.answers',
 ])
@@ -155,13 +140,13 @@ const agentTrafficKinds = new Set([
   'workspaces.lander-report',
 ])
 
-export function backgroundRow(
-  {
-    entry,
-    calls,
-  }: { entry: EntryRecord; calls: readonly { id: string; name: string; arguments: unknown }[] },
-  log: Readonly<MessagesData> | null | undefined,
-): boolean | 'hidden' {
+export function backgroundRow({
+  entry,
+  calls,
+}: {
+  entry: EntryRecord
+  calls: readonly { id: string; name: string; arguments: unknown }[]
+}): boolean | 'hidden' {
   if (hiddenUncountedCompactKinds.has(entry.kind)) return 'hidden'
   if (landed(entry)) return false
   if (agentTrafficKinds.has(entry.kind)) return true
@@ -178,10 +163,7 @@ export function backgroundRow(
         (call.name === 'message' &&
           (call.arguments as { to?: unknown } | undefined)?.to !== 'user'),
     )
-  if (message.stopReason !== 'stop') return false
-  if (routedTo(log?.messages ?? [], entry).length) return true
-  const answered = answeredMessages(log?.messages ?? [], entry.conversationId, entry.id)
-  return answered.length > 0 && answered.every((m) => m.reply && m.from !== 'user')
+  return false
 }
 
 const routedTo = (messages: readonly Message[], entry: EntryRecord) =>
@@ -195,17 +177,20 @@ export function threadRow(
   if (hiddenUncountedCompactKinds.has(entry.kind) || entry.kind === 'pi.system') return 'hidden'
   if (entry.kind === 'pi.user') return true
   const summaryOfTheUsersOwnTalk =
-    entry.kind === 'sidechat.summary' || entry.kind === 'voice.summary'
+    entry.kind === 'side-chat.summary' ||
+    entry.kind === 'sidechat.summary' ||
+    entry.kind === 'voice.summary'
   if (summaryOfTheUsersOwnTalk) return true
   if (MessageEntry.is(entry) || ReplyEntry.is(entry)) {
     const data: { from?: unknown } | undefined = entry.data
     return data?.from === 'user'
   }
-  if (entry.kind !== 'pi.assistant' || backgroundRow(row, log) !== false) return false
+  if (entry.kind !== 'pi.assistant' || backgroundRow(row) !== false) return false
   if (calls.length)
     return calls.some(
       (call) =>
         scriptMessaged(call, log) ||
+        call.name === ASK ||
         (call.name === 'message' &&
           (call.arguments as { to?: unknown } | undefined)?.to === 'user'),
     )
@@ -281,27 +266,10 @@ export function counterparts(
 export const answerTo = (messages: readonly Message[], question: Message) =>
   messages.find((m) => m.from === 'user' && m.re === question.id)
 
-export function openMessages(
-  messages: readonly Message[],
-  id: number,
-  branches: readonly {
-    id: number
-    starter?: number
-    working?: boolean
-  }[] = [],
-  automations?: WaitFacts['automations'],
-) {
-  const owedBranches = branches.filter((branch) => {
-    if (branch.starter !== id) return false
-    const wait = waitsOn(branch.id, { ...branch, messages, automations })
-    return wait?.on === 'agent' && wait.to === id
-  })
+export function openMessages(messages: readonly Message[], id: number) {
   return {
-    waiting: messages.filter((m) => m.from === id && isOwed(m)),
-    requests: messages.filter(
-      (m) => m.to === id && isOwed(m) && !owedBranches.some((b) => b.id === m.from),
-    ),
-    owed: owedBranches,
+    waiting: messages.filter((m) => m.from === id && typeof m.to !== 'number' && isOwed(m)),
+    requests: messages.filter((m) => typeof m.from !== 'number' && m.to === id && isOwed(m)),
     delivering: messages.filter((m) => m.from === id && m.state === 'sent'),
   }
 }

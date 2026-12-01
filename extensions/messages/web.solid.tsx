@@ -7,7 +7,6 @@ import {
 } from '@/sdk/solid'
 import { CompactAnswer, MessageAnswerLabel, HiddenEntry } from './compact-answer.solid.tsx'
 import { scriptMessaged, threadRow, ultimateCompact } from './data.web.ts'
-import { JudgedAnswerLabel } from './judged.solid.tsx'
 import { MessageInput } from './message-input.solid.tsx'
 import { Speaker } from './speaker.solid.tsx'
 import { StretchSummary } from './stretch-summary.solid.tsx'
@@ -38,11 +37,12 @@ export default defineWebExtension({
     'board.open': hidden,
     'pi.assistant': CompactAnswer,
   },
-  tools: { message: MessageCall, branch: BranchCall },
+  tools: { message: MessageCall, ask: MessageCall, branch: BranchCall },
   compact: {
     when: (conversation, docs) => ultimateCompact(conversation, docs[StandingDoc.kind]),
     tools: [
       'message',
+      'ask',
       'branch',
       'workspace',
 
@@ -52,7 +52,7 @@ export default defineWebExtension({
     thread: (row, docs) => threadRow(row, docs.board as MessagesData | null | undefined),
     summary: StretchSummary,
   },
-  answerLabels: [MessageAnswerLabel, JudgedAnswerLabel],
+  answerLabels: [MessageAnswerLabel],
   provides: [
     provide(AnswerSpeaker, Speaker),
     provide(

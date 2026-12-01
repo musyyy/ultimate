@@ -17,6 +17,8 @@ import { projectDecision, readDecision, useProjectSetup } from './project-setup.
 import { discoverExtensions } from './discovery.ts'
 import { isMissing } from './errors.shared.ts'
 import { fileMemo } from './memo.ts'
+import type { FileMemoState } from './memo.ts'
+import type { ExtensionHost } from '../server/extensions.ts'
 
 type DeferredToolNamesWhenInheritingAll = string[]
 export interface AgentDefinition {
@@ -34,6 +36,7 @@ export interface AgentDefinition {
   skills?: string[]
   isolate?: 'none' | 'worktree'
   resident?: boolean
+  chapters?: 'continue' | 'fresh'
   fast?: boolean
   summaries?: boolean
   title?: string
@@ -177,11 +180,12 @@ export function definitionAgent(
   const tools = [
     ...new Map([...parent.tools, ...parent.deferred].map((tool) => [tool.name, tool])).values(),
   ]
-  const named = [...(definition?.tools ?? []), ...(definition?.addTools ?? [])]
+  const listed = definition?.tools?.includes('message')
+    ? [...definition.tools, 'ask']
+    : definition?.tools
+  const named = [...(listed ?? []), ...(definition?.addTools ?? [])]
   const offered = tools.filter(
-    (tool) =>
-      !excludeTools.includes(tool.name) &&
-      (!definition?.tools || definition.tools.includes(tool.name)),
+    (tool) => !excludeTools.includes(tool.name) && (!listed || listed.includes(tool.name)),
   )
   const scriptOnly = offered.some((tool) => tool.name === 'codemode')
     ? parent.callable.filter(
@@ -230,6 +234,7 @@ const fields = new Set([
   'skills',
   'isolate',
   'resident',
+  'chapters',
   'fast',
   'summaries',
   'title',
@@ -245,6 +250,7 @@ function parseSettings(frontmatter: Record<string, unknown>): Partial<
     | 'family'
     | 'isolate'
     | 'resident'
+    | 'chapters'
     | 'fast'
     | 'summaries'
     | 'denyTools'
@@ -263,6 +269,7 @@ function parseSettings(frontmatter: Record<string, unknown>): Partial<
     family,
     isolate,
     resident,
+    chapters,
     fast,
     summaries,
     denyTools,
@@ -290,6 +297,8 @@ function parseSettings(frontmatter: Record<string, unknown>): Partial<
     throw new Error('isolate must be none or worktree')
   if (resident !== undefined && typeof resident !== 'boolean')
     throw new Error('resident must be a boolean')
+  if (chapters !== undefined && chapters !== 'continue' && chapters !== 'fresh')
+    throw new Error('chapters must be continue or fresh')
   if (fast !== undefined && typeof fast !== 'boolean') throw new Error('fast must be a boolean')
   if (summaries !== undefined && typeof summaries !== 'boolean')
     throw new Error('summaries must be a boolean')
@@ -306,6 +315,7 @@ function parseSettings(frontmatter: Record<string, unknown>): Partial<
     ...(family ? { family: family } : {}),
     ...(isolate ? { isolate: isolate } : {}),
     ...(resident !== undefined ? { resident: resident } : {}),
+    ...(chapters === undefined ? {} : { chapters }),
     ...(fast !== undefined ? { fast } : {}),
     ...(summaries !== undefined ? { summaries } : {}),
     ...(denyTools !== undefined ? { denyTools } : {}),
@@ -464,24 +474,38 @@ export async function discoveryPaths(ultimateRoot: string, projectRoot: string, 
   ]
 }
 
-export function cachedDiscovery(
-  ultimateRoot: string,
-  projectRoot: string,
-  userHome: string,
-  modelRuntime: ModelRuntime,
-) {
-  let snapshot: readonly unknown[] | undefined
-  let snapshots = 0
-  return fileMemo({
-    paths: () => discoveryPaths(ultimateRoot, projectRoot, userHome),
-    read: () => discoverAgents(ultimateRoot, projectRoot, userHome, modelRuntime),
-    key: () => {
-      const replacedWhenModelsOrLoginsChange = modelRuntime.getAvailableSnapshot()
-      if (replacedWhenModelsOrLoginsChange !== snapshot) snapshots++
-      snapshot = replacedWhenModelsOrLoginsChange
-      return String(snapshots)
+type DiscoveryState = FileMemoState<AgentDiscovery> & {
+  snapshot?: readonly unknown[]
+  snapshots: number
+}
+
+export function agentDefinitions(
+  host: Pick<
+    ExtensionHost,
+    'resource' | 'ultimateRoot' | 'projectRoot' | 'userHome' | 'modelRuntime'
+  >,
+  projectRoot = host.projectRoot,
+): Promise<AgentDiscovery> {
+  const { ultimateRoot, userHome, modelRuntime } = host
+  const byReader = host.resource(
+    `agents.discovery-by-reader:${projectRoot}`,
+    () => new WeakMap<typeof discoverAgents, DiscoveryState>(),
+  )
+  const state = byReader.get(discoverAgents) ?? { snapshots: 0 }
+  byReader.set(discoverAgents, state)
+  return fileMemo(
+    {
+      paths: () => discoveryPaths(ultimateRoot, projectRoot, userHome),
+      read: () => discoverAgents(ultimateRoot, projectRoot, userHome, modelRuntime),
+      key: () => {
+        const replacedWhenModelsOrLoginsChange = modelRuntime.getAvailableSnapshot()
+        if (replacedWhenModelsOrLoginsChange !== state.snapshot) state.snapshots++
+        state.snapshot = replacedWhenModelsOrLoginsChange
+        return String(state.snapshots)
+      },
     },
-  })
+    state,
+  )()
 }
 
 export async function discoverAgents(
@@ -572,6 +596,7 @@ export interface DefinitionFields {
   skills?: string[]
   isolate?: 'none' | 'worktree'
   resident?: boolean
+  chapters?: 'continue' | 'fresh'
   fast?: boolean
   summaries?: boolean
   title?: string
@@ -611,6 +636,7 @@ export function serializeDefinition(
     ...(frontmatter.skills ? [`skills: ${toolList(frontmatter.skills)}`] : []),
     ...(frontmatter.isolate === 'worktree' ? ['isolate: worktree'] : []),
     ...(frontmatter.resident !== undefined ? [`resident: ${frontmatter.resident}`] : []),
+    ...(frontmatter.chapters ? [`chapters: ${frontmatter.chapters}`] : []),
     ...(frontmatter.fast ? ['fast: true'] : []),
     ...(frontmatter.summaries === false ? ['summaries: false'] : []),
     ...(frontmatter.title ? [`title: ${scalar(frontmatter.title)}`] : []),
@@ -691,6 +717,8 @@ export async function saveOverlay(
     settings.push(`isolate: ${form.isolate ?? 'none'}`)
   if ((form.resident ?? false) !== (base.resident ?? false))
     settings.push(`resident: ${form.resident ?? false}`)
+  if ((form.chapters ?? 'continue') !== (base.chapters ?? 'continue'))
+    settings.push(`chapters: ${form.chapters ?? 'continue'}`)
   if ((form.fast ?? false) !== (base.fast ?? false)) settings.push(`fast: ${form.fast ?? false}`)
   if ((form.summaries ?? true) !== (base.summaries ?? true))
     settings.push(`summaries: ${form.summaries ?? true}`)

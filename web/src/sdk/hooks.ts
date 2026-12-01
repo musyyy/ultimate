@@ -144,7 +144,7 @@ export type {
 } from './types.ts'
 /**
  * The points the core reads: a run's start, the parked runs, a message's reference, the upload target, the empty
- * transcript, the composer's placeholder and talk shortcut, a conversation's kind, a final answer's speaker and where
+ * transcript, the transcript's marks, the composer's placeholder and talk shortcut, a conversation's kind, a final answer's speaker and where
  * an error card sends its report.
  */
 export {
@@ -160,6 +160,8 @@ export {
   ParkedRuns,
   PromptRecorder,
   RunStart,
+  TranscriptMark,
+  TranscriptMarks,
 } from './types.ts'
 /** Whether `region` overlays the page on `viewport` (a phone's sidebar, a phone's or tablet's panel) instead of docking. */
 export { overlays } from './viewport.ts'
@@ -338,6 +340,15 @@ export function useExtensionUiState<T extends JsonValue>(key: string, initial: T
 }
 
 /**
+ * Keeps each UI state key apart per person, like the shell's navigation: state of a view one person moves (a dock
+ * opened, a row selected) that must not move another person's screen. Call it once at module level, before any
+ * component reads the keys; `useUiState` then reads and writes the person's own copy.
+ */
+export function perViewerUiState(...keys: string[]) {
+  for (const key of keys) uiState.perViewer(key)
+}
+
+/**
  * Options of `useAction`: `on` is an accessor that triggers another call when its value changes (compared as JSON), and
  * `conversation` the one to call it on instead of the scoped or shown one, such as `ROOT` for state that lives there.
  * `every` polls in ms: a number, or a function of the latest answer returning one (undefined stops polling).
@@ -352,12 +363,12 @@ export type UseActionOptions<T = unknown> = {
 
 /**
  * Calls the server action `ref` with `args`, sharing the result across readers of the same action, args and
- * conversation. Refetches on mount, when `on()` changes, at the `every` interval, on focus with `focus`, and after a
+ * conversation. `args` may be an accessor: the read follows its value. Refetches on mount, when `on()` changes, at the `every` interval, on focus with `focus`, and after a
  * restart. Read `data`, `error` and `loading` through their accessors, or call `refetch()` directly.
  */
 export function useAction<Args, T>(
   ref: ActionRef<Args, T>,
-  ...[args, options = {}]: ActionArgs<Args, UseActionOptions<T>>
+  ...[args, options = {}]: ActionArgs<Args | Accessor<Args>, UseActionOptions<T>>
 ) {
   const { state } = shared()
   const scope = useContext(ConversationScope)
@@ -368,7 +379,12 @@ export function useAction<Args, T>(
       const { view, requested } = state()
       conversation = view?.conversation.id ?? requested ?? ROOT
     }
-    return reads.get(ref.extension, ref.name, args, conversation)
+    return reads.get(
+      ref.extension,
+      ref.name,
+      typeof args === 'function' ? (args as Accessor<Args>)() : args,
+      conversation,
+    )
   })
   const [current, setCurrent] = createSignal<ReadState>(() => read().get())
   const interval = createMemo(() =>
@@ -432,6 +448,8 @@ const selected =
 export function useStore<T>(select: (state: State) => T): Accessor<T> {
   return selected(select)()
 }
+export const dismissMissingConversation = (id: ConversationId) =>
+  store.dismissMissingConversation(id)
 /** Stream state: connecting, open, or reconnecting. */
 export const useConnection = selected((state) => state.connection)
 /** Build identity, machine, process, persistence, code, extensions, skills, context files. */
@@ -440,6 +458,12 @@ export const useSystem = selected((state) => state.system)
 export const useConversations = selected((state) => state.conversations)
 /** The live task graph of every conversation. */
 export const useTasks = selected((state) => state.tasks)
+/**
+ * The pages people have open on this server now, this one included, each with whose view it shows (absent for the
+ * shared view) and whether its tab is visible. Pages an agent drives never count. Where a view is lives in its `shell.*`
+ * keys of the raw UI document (`useStore((state) => state.shared)`), `viewer:<viewer>:shell.*` for a named viewer.
+ */
+export const usePages = selected((state) => state.pages)
 
 const eventFeed = docRef<{ events: EventRecord[] }>(EVENT_FEED)
 

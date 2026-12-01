@@ -416,7 +416,7 @@ it('sends a Solid form to the kit Form, whose submit Button keeps who submitted 
   </form>
 )`
   expect(lint('ui-kit-roles', 'extensions/todos/panel.solid.tsx', source)).toEqual([
-    `Use the kit's Form from @/components/ui and start the change in its type="submit" Button's onClick, which Enter in a field presses too.`,
+    `Use the kit's Form from @/components/ui/form.solid.tsx and start the change in its type="submit" Button's onClick, which Enter in a field presses too.`,
   ])
   expect(lint('ui-kit-roles', 'web/src/components/ui/form.solid.tsx', source)).toEqual([])
 })
@@ -430,6 +430,44 @@ it('sends a Solid bare button to the kit Button, which the agent bridge can see 
   expect(lint('ui-kit-roles', 'extensions/instance/link.solid.tsx', source)).toHaveLength(1)
   expect(lint('ui-kit-roles', 'extensions/instance/test/link.test.solid.tsx', source)).toEqual([])
   expect(lint('ui-kit-roles', 'web/src/components/ui/button.solid.tsx', source)).toEqual([])
+})
+
+it('rejects a menu label directly in the content but accepts a label in a group', () => {
+  const source = `import {
+  DropdownMenuContent as Content,
+  DropdownMenuGroup,
+  DropdownMenuLabel as Label,
+} from '@/components/ui/dropdown-menu.solid.tsx'
+export const Menu = () => (
+  <Content>
+    <Label>File actions</Label>
+    <DropdownMenuGroup><Label>Convert</Label></DropdownMenuGroup>
+  </Content>
+)`
+  expect(diagnose('no-ungrouped-menu-label', 'extensions/example/menu.solid.tsx', source)).toEqual([
+    'A DropdownMenuLabel directly in DropdownMenuContent throws because it has no group to label. Put it inside a DropdownMenuGroup or DropdownMenuRadioGroup.',
+  ])
+})
+
+it('rejects UI-state hooks evaluated by a JSX prop getter', () => {
+  const source = `import { useExtensionUiState, useUiState as useSetting } from '@/sdk/solid'
+import { Switch } from '@/components/ui/switch.solid.tsx'
+export const Settings = () => {
+  const digest = useExtensionUiState('digest', false)
+  return <>
+    <Switch aria-label="Digest" bind={digest} />
+    <Switch aria-label="Sounds" bind={useExtensionUiState('sounds', false)} />
+    <Switch aria-label="Focus" bind={enabled() ? useSetting('focus', false) : undefined} />
+  </>
+}`
+  expect(
+    diagnose('no-ui-state-hook-in-prop', 'extensions/example/settings.solid.tsx', source),
+  ).toEqual(
+    ['useExtensionUiState', 'useUiState'].map(
+      (hook) =>
+        `A Solid prop is a getter, so calling ${hook} there creates new reactive state on each read. Call it once in the component body and pass its result to the prop.`,
+    ),
+  )
 })
 
 it('rejects a pressed Button because the agent cannot read its state', () => {
@@ -475,7 +513,7 @@ import { createSignal } from 'solid-js'
 import { useDoc } from '@/sdk/solid'
 import { Button } from '@/components/ui/button.solid.tsx'`
   const message =
-    'Import the component from @/components/ui; for a behavior the kit lacks, compose it with definePrimitive from @ui-sdk/core.'
+    'Import the component from its file in @/components/ui/, such as @/components/ui/switch.solid.tsx; for a behavior the kit lacks, compose it with definePrimitive from @ui-sdk/core.'
   for (const file of [
     'extensions/echo/panel.solid.tsx',
     'web/src/app/panel.solid.tsx',
@@ -512,17 +550,17 @@ it('sends hand-made widget roles to the UI kit, outside the kit itself', () => {
   </div>
 )`
   expect(lint('ui-kit-roles', 'extensions/echo/list.solid.tsx', source)).toEqual([
-    "Use the kit's Listbox or Select from @/components/ui.",
-    "Use the kit's Switch from @/components/ui.",
-    "Use the kit's Slider from @/components/ui.",
-    "Use the kit's Tabs from @/components/ui.",
+    "Use the kit's Listbox or Select from its file in @/components/ui/.",
+    "Use the kit's Switch from its file in @/components/ui/.",
+    "Use the kit's Slider from its file in @/components/ui/.",
+    "Use the kit's Tabs from its file in @/components/ui/.",
   ])
   expect(lint('ui-kit-roles', 'web/src/components/ui/listbox.solid.tsx', source)).toEqual([])
 })
 
 it('makes an optional extension declare the optional extensions whose browser code it runs', () => {
-  // extensions/voice-live/dock.solid.tsx at 0e174ad: voice ran dictation's and read aloud's browser code, so with
-  // either turned off it opened half-working ("OpenAI voice: Unknown extension action", a dead talk shortcut).
+  // At 0e174ad, the talk panel ran dictation's and read aloud's browser code. With either turned off it opened
+  // half-working ("OpenAI voice: Unknown extension action", a dead talk shortcut).
   const dock = `import { capture, setFallback } from '../dictation/ui.solid.tsx'
 import type { Recorded } from '../dictation/ui.solid.tsx'
 import { speech, splitReply } from '../read-aloud/ui.solid.tsx'
@@ -533,8 +571,8 @@ import { Changed } from '../health/refs.ts'`
       (message) => /echo runs ([a-z-]+)'s browser code/.exec(message)?.[1],
     ),
   ).toEqual(['dictation', 'read-aloud', 'health'])
-  expect(diagnose('declared-requires', 'extensions/voice-live/dock.solid.tsx', dock)).toEqual([
-    expect.stringContaining("voice-live runs health's browser code"),
+  expect(diagnose('declared-requires', 'extensions/side-chat/dock.solid.tsx', dock)).toEqual([
+    expect.stringContaining("side-chat runs health's browser code"),
   ])
   expect(diagnose('declared-requires', 'extensions/conversations/rows.solid.tsx', dock)).toEqual([])
 })
@@ -608,4 +646,23 @@ export const replicaKey = (kind: string) => kind`
   const parts = `/** Renders a slot by name. */
 export function Slot() {}`
   expect(lint('no-comments', 'web/src/sdk/parts.solid.tsx', parts)).toEqual([])
+})
+
+it('rejects a prompt written in code for configure, as the side chat shipped one, and accepts a definition’s instructions', () => {
+  const rejects = (source: string) =>
+    diagnose('instructions-from-definitions', 'extensions/mine/server.ts', source)
+  // extensions/side-chat/server.ts at af00ffc: the side chat's whole prompt built in code, invisible in the Agents panel.
+  const shipped = `await configure(tx, fork.id, {
+    model,
+    thinkingLevel: thinkingFor(host, model, session.thinking),
+    instructions: sideChatPrompt(fork.id, source, sourceName, !!host.want(VideoApi), question),
+  })`
+  expect(rejects(shipped)).toEqual([expect.stringContaining('Ship it as an agent definition')])
+  expect(rejects(`configure(tx, id, { instructions: 'You are a helper.' })`)).toHaveLength(1)
+  expect(
+    rejects(`configure(tx, id, { instructions: sideChatPrompt(definition.instructions, id) })
+      configure(tx, id, { instructions: coordinator.instructions })
+      configure(tx, id, { instructions: \`\${definition.instructions}\\nWork only in \${path}\` })
+      configure(tx, id, { cwd: root })`),
+  ).toEqual([])
 })

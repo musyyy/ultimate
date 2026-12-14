@@ -269,6 +269,7 @@ it("answers a guessed tool name with the server's real names", async () => {
     }),
     onOpen: (callback: () => Promise<void>) => void callback(),
     onClose: (callback: () => Promise<void>) => closers.push(callback),
+    implement: () => {},
   })
   const [mcpTool] = (await mcp(host)).tools!
   cleanup.push(async () => {

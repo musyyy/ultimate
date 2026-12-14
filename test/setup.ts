@@ -27,7 +27,10 @@ process.env.TAILSCALE_COMMAND = join(testTmpdir, 'no-tailscale')
 const gitConfigs = Number(process.env.GIT_CONFIG_COUNT ?? 0)
 process.env[`GIT_CONFIG_KEY_${gitConfigs}`] = 'maintenance.auto'
 process.env[`GIT_CONFIG_VALUE_${gitConfigs}`] = 'false'
-process.env.GIT_CONFIG_COUNT = String(gitConfigs + 1)
+// A machine's `tag.gpgSign true` turns a test's lightweight `git tag` into a signed tag that waits on an editor.
+process.env[`GIT_CONFIG_KEY_${gitConfigs + 1}`] = 'tag.gpgSign'
+process.env[`GIT_CONFIG_VALUE_${gitConfigs + 1}`] = 'false'
+process.env.GIT_CONFIG_COUNT = String(gitConfigs + 2)
 // Instance startup sweeps must never inspect the machine's real preview homes during tests.
 const previousTmpdir = process.env.TMPDIR
 process.env.TMPDIR = testTmpdir

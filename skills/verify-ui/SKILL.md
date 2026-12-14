@@ -9,7 +9,8 @@ Never claim a UI change works without an image of it.
 
 ## Where to look
 
-- `web/` and built-in `extensions/` changes in the host's own checkout reload in the running host: omit `url`.
+- `web/`, built-in `extensions/` changes in the host's own checkout and user `~/.ultimate/extensions/` reload in the
+  running host: omit `url`. A preview copies user extensions when it starts, so start it after the edit.
 - A worktree, a branch or a project `.ultimate/extensions/` change does not reach the host: start a preview of the
   checkout (`instance start`) and pass its URL. `server/` or `shared/` changes need a fresh preview.
 
@@ -61,11 +62,11 @@ Never claim a UI change works without an image of it.
 
 1. Every state: loading, empty, error, one item, many items, a long title.
 2. It matches its neighbours: an existing card or panel next to it, theme tokens, spacing.
-3. Transcript UI, on a long conversation:
+3. Phone width: a screenshot at `width: 390` of everything you changed.
+4. Transcript UI, on a long conversation:
    1. scrollback: scroll up and back down; nothing jumps or reflows;
    2. live streaming: watch a reply and its tool calls stream in;
-   3. folding: fold and unfold tool calls and update groups;
-   4. phone width: a screenshot at `width: 390`.
-4. No new console errors.
+   3. folding: fold and unfold tool calls and update groups.
+5. No new console errors.
 
 Say what you could not reach as unverified, with the reason.

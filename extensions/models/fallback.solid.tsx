@@ -49,12 +49,12 @@ export function FellBack(props: SolidEntryProps) {
           class="min-w-0 rounded-md border border-border border-l-2 border-l-warning/60 bg-muted/20"
           data-models-fallback
         >
-          <header class="flex flex-wrap items-center gap-2 border-b border-border/60 px-3 py-2 font-mono text-[11px] text-muted-foreground">
+          <header class="flex flex-wrap items-center gap-2 border-b border-border/60 px-3 py-2 font-mono text-[0.6875rem] text-muted-foreground">
             <Cpu class="size-3.5 text-warning" />
             <span>{heading(data())}</span>
           </header>
-          <div class="space-y-2 px-3 py-3 text-[13px] leading-relaxed">
-            <p class="font-mono text-[12px]">
+          <div class="space-y-2 px-3 py-3 text-[0.8125rem] leading-relaxed">
+            <p class="font-mono text-[0.75rem]">
               <Show when={data().to} fallback={<span class="text-foreground">{data().from}</span>}>
                 {(to) => (
                   <>
@@ -69,7 +69,7 @@ export function FellBack(props: SolidEntryProps) {
               {explanation(data())}{' '}
               <Button
                 aria-label={`Pick another model${suffix()}`}
-                class="inline text-[13px] font-normal text-foreground hover:underline"
+                class="inline text-[0.8125rem] font-normal text-foreground hover:underline"
                 onClick={() =>
                   openPicker({
                     conversationId: props.entry.conversationId,
@@ -86,7 +86,7 @@ export function FellBack(props: SolidEntryProps) {
                 or{' '}
                 <Button
                   aria-label={`Log in to ${providerOf(data())}${suffix()}`}
-                  class="inline text-[13px] font-normal text-foreground hover:underline"
+                  class="inline text-[0.8125rem] font-normal text-foreground hover:underline"
                   onClick={() =>
                     openLogin({
                       conversationId: props.entry.conversationId,

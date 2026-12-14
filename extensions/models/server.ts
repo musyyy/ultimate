@@ -91,10 +91,9 @@ function running(host: ExtensionHost, args: ActionInput<{ flowId: string }>) {
 }
 const withoutUndefined = <T>(value: T): MutableJson<T> => JSON.parse(JSON.stringify(value))
 
-export const userActions = ['login', 'answer', 'cancel', 'logout']
 export const traceSealed = true
 
-const invalidateLoginHealthBestEffort = async (host: ActionContext['host'], provider: string) =>
+const recordLoginChangeBestEffort = async (host: ActionContext['host'], provider: string) =>
   host
     .harness()
     .commit((tx) => host.emit(tx, LoginChanged, { provider }), context)
@@ -121,11 +120,6 @@ export const actions = {
     return null
   }),
   setDefault: implementAction(SetDefaultAction, async (args, { host, conversationId }) => {
-    if (
-      conversationId !== undefined &&
-      (await host.harness().snapshot(host.metadata, conversationId, context))?.external
-    )
-      throw new Error('Set the model through Antigravity’s ACP controls')
     const change = await setDefault(host, text(args, 'model'))
     if (conversationId !== undefined)
       await host.harness().commit(async (tx) => {
@@ -222,7 +216,7 @@ export const actions = {
         .then(() => (signal.aborted ? 'cancel' : 'complete'), credentialSafeLoginRejection)
         .then(async (status) => {
           live.delete(flowId)
-          if (status === 'complete') await invalidateLoginHealthBestEffort(host, provider)
+          if (status === 'complete') await recordLoginChangeBestEffort(host, provider)
           return queueLoginDocumentUpdate((state) => {
             state.status = status
             delete state.prompt
@@ -249,7 +243,7 @@ export const actions = {
   logout: implementAction(LogoutAction, async (args, { host }) => {
     const provider = text(args, 'provider')
     await host.modelRuntime.logout(provider)
-    await invalidateLoginHealthBestEffort(host, provider)
+    await recordLoginChangeBestEffort(host, provider)
     return null
   }),
   refreshCatalog: implementAction(RefreshCatalogAction, async (_args, { host, signal }) => {
@@ -302,7 +296,7 @@ export default async function models(host: ExtensionHost) {
     name: 'models',
     hooks: [
       hook(GenerationTask, {
-        // Pi upstream: @earendil-works/pi-durable@1.7.0 — patched transactional beforeInput hook.
+        // Pi upstream: @earendil-works/pi-durable@1.10.0 — patched transactional beforeInput hook.
         prepareInput: async ({ conversationId }, ctx) => {
           const agent = await host.harness().snapshot(AgentDoc, conversationId, ctx)
           await checkLogin(host, conversationId, agent?.model, loginChecks)

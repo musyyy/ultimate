@@ -9,6 +9,7 @@ import { HOME, createRegistry } from './registry.ts'
 import { createStore } from './store.ts'
 import { createTestHook } from './test-hook.ts'
 import { createUiAgent } from './agent.ts'
+import { createControlWaiter } from './controls.ts'
 import { agentsPage } from './writer.ts'
 import { firstRender } from './resume.ts'
 import { createUiState, tabWrites } from './ui-state.ts'
@@ -49,7 +50,10 @@ export const reads = createReads(api, store)
 
 const { shares: followsSharedUiState, ...tabOnly } = tabWrites({
   driven,
-  detached: sessionStorage.getItem('ultimate.detached') === '1',
+  detached:
+    sessionStorage.getItem('ultimate.detached') === '1' ||
+    initialUrl.searchParams.has('showme') ||
+    initialUrl.searchParams.has('shell'),
   webdriver: navigator.webdriver,
 })
 
@@ -62,45 +66,19 @@ export const uiState = createUiState(followsSharedUiState ? api.updateUi : undef
   ...tabOnly,
 })
 
-if (followsSharedUiState && !driven) {
-  const present = () => store.present(document.visibilityState === 'visible')
-  present()
-  addEventListener('visibilitychange', present)
-}
-
 export const uiAgent = createUiAgent()
+export const controlWaiter = createControlWaiter(uiAgent.bridge, firstRender, (signal) =>
+  reads.settledInUse(signal),
+)
 
 export const registry = createRegistry()
 
-if (driven)
-  window.ultimate = createTestHook(store, api, uiAgent, uiState, firstRender, (signal) =>
-    reads.settledInUse(signal),
-  )
+if (driven) window.ultimate = createTestHook(store, api, uiAgent, uiState, controlWaiter)
 
 export const bundle = document.querySelector<HTMLMetaElement>('meta[name=ultimate-web]')?.content
 
 const reloadNoticeMs = 600
 let switching = false
-let reloadHolds = 0
-let reloadWaits = false
-
-function reloadUnlessHeld() {
-  if (reloadHolds) reloadWaits = true
-  else location.reload()
-}
-
-/** Keeps the page from switching to a new bundle until the returned release runs (a recording in progress). */
-export function holdReload() {
-  reloadHolds++
-  let released = false
-  return () => {
-    if (released) return
-    released = true
-    reloadHolds--
-    if (!reloadHolds && reloadWaits) location.reload()
-  }
-}
-
 const switchKey = 'ultimate.web-switch'
 export const switched = ((): { at: number; changed: string[] } | undefined => {
   const stored = sessionStorage.getItem(switchKey)
@@ -123,9 +101,10 @@ function resetRevisionsBeforeUiSnapshot(process: string | undefined, shared: unk
   }
 }
 
+let appliedTheme: string | undefined
+
 store.subscribe(() => {
-  const { shared, ui, system, viewer } = store.getState()
-  uiState.view(viewer)
+  const { shared, ui, system } = store.getState()
   if (system && !registry.getReady().ready) registry.receiveSystem()
 
   if (!switching && system?.web.id && bundle && system.web.id !== bundle) {
@@ -134,7 +113,7 @@ store.subscribe(() => {
       switchKey,
       JSON.stringify({ at: Date.now(), changed: system.web.changed }),
     )
-    deadline(reloadNoticeMs, reloadUnlessHeld)
+    deadline(reloadNoticeMs, () => location.reload())
   }
 
   const process = system && `${system.process.pid}:${system.process.generation}`
@@ -164,20 +143,22 @@ store.subscribe(() => {
     replaceSelection = false
   }
 
-  localStorage.setItem('ultimate.theme', ui.theme)
-  document.documentElement.classList.toggle('dark', ui.theme === 'dark')
-
-  document
-    .querySelector('meta[name=theme-color]')
-    ?.setAttribute('content', ui.theme === 'dark' ? '#0e0e10' : '#f2f3f5')
+  if (ui.theme !== appliedTheme) {
+    appliedTheme = ui.theme
+    localStorage.setItem('ultimate.theme', ui.theme)
+    document.documentElement.classList.toggle('dark', ui.theme === 'dark')
+    document
+      .querySelector('meta[name=theme-color]')
+      ?.setAttribute('content', ui.theme === 'dark' ? '#0e0e10' : '#f2f3f5')
+  }
 })
 
-const compactFailures = new Set<string>()
+const whenFailures = new Set<string>()
 
-export function reportCompact(extension: string, error: unknown) {
-  const failure = `extension ${extension}: compact is off, its when() threw: ${errorMessage(error)}`
-  if (compactFailures.has(failure)) return
-  compactFailures.add(failure)
+export function reportWhen(what: 'compact' | 'panel', extension: string, error: unknown) {
+  const failure = `extension ${extension}: ${what} is off, its when() threw: ${errorMessage(error)}`
+  if (whenFailures.has(failure)) return
+  whenFailures.add(failure)
   queueMicrotask(() => store.notify({ level: 'error', message: failure }))
 }
 

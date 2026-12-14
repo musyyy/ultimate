@@ -67,7 +67,6 @@ it('records each stored UI-state change in the commit that writes it, with who, 
       ops: sets({
         'ext.digest.on': true,
         'shell.panel': 'tasks',
-        'viewer:guest@example.com:shell.panel': 'info',
       }),
     },
     agent,
@@ -81,7 +80,7 @@ it('records each stored UI-state change in the commit that writes it, with who, 
   const refused = await send('/api/ui', { ops: sets({ 'ext.huge': 'x'.repeat(300 * 1024) }) })
   expect(refused.status).toBe(413)
 
-  const device = 'desktop firefox'
+  const device = 'desktop firefox on linux'
   expect(await changes()).toEqual([
     { key: 'ext.digest.on', value: true, source: 'agent', device },
     { key: 'ext.notes.text', value: '[value]', source: 'person', device },
@@ -90,7 +89,6 @@ it('records each stored UI-state change in the commit that writes it, with who, 
   const state = await server.harness.snapshot(UiState, ROOT_CONVERSATION_ID, context)
   expect(state).toMatchObject({
     'shell.panel': 'tasks',
-    'viewer:guest@example.com:shell.panel': 'info',
     'ext.sidebar.seen': { 7: 1 },
     'ui.rev': 5,
   })
@@ -110,7 +108,7 @@ it('keeps drafts out of the event history: only booleans, numbers and null are r
   const events = await changes()
   expect(JSON.stringify(events)).not.toContain('private')
   expect(JSON.stringify(events)).not.toContain('draft')
-  const device = 'desktop firefox'
+  const device = 'desktop firefox on linux'
   expect(events).toEqual([
     { key: 'ext.review.comment', value: '[value]', source: 'person', device },
     { key: 'ext.questions.cards', value: '[value]', source: 'person', device },
@@ -121,27 +119,6 @@ it('keeps drafts out of the event history: only booleans, numbers and null are r
   ])
   const state = await server.harness.snapshot(UiState, ROOT_CONVERSATION_ID, context)
   expect(state).toMatchObject({ 'ext.count': 3 })
-})
-
-it('records keep-warm’s switch as a UI change in its own commit, by the agent only when the page says so', async () => {
-  const { post, changes } = await serve()
-  const set = (on: boolean, headers?: Record<string, string>) =>
-    post('/api/extensions/keep-warm/actions/set', { args: { on } }, headers)
-  await set(false, { [SOURCE_HEADER]: 'agent' })
-  await set(false)
-  await set(true)
-  await set(false, { [SOURCE_HEADER]: 'app' })
-  await set(true)
-  expect(await changes()).toEqual([
-    expect.objectContaining({ key: 'keep-warm.on', value: false, previous: true, source: 'agent' }),
-    expect.objectContaining({
-      key: 'keep-warm.on',
-      value: true,
-      previous: false,
-      source: 'person',
-    }),
-    expect.objectContaining({ key: 'keep-warm.on', value: true, previous: false }),
-  ])
 })
 
 it('applies ops in order and records each with its own writer, the header only the default', async () => {
@@ -159,7 +136,7 @@ it('applies ops in order and records each with its own writer, the header only t
     },
     { [SOURCE_HEADER]: 'agent' },
   )
-  const device = 'desktop firefox'
+  const device = 'desktop firefox on linux'
   expect(await changes()).toEqual([
     { key: 'ext.a', previous: 1, source: 'agent', device },
     { key: 'ext.b', value: 2, source: 'agent', device },

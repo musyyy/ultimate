@@ -1,4 +1,4 @@
-import { access, mkdir, readdir } from 'node:fs/promises'
+import { access, mkdir, readdir, rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -14,7 +14,7 @@ import { fetchAssets, sourceFrames } from '../../lib/source-frames.shared.ts'
 import { watchSteer } from '../../lib/steer.ts'
 import { within as withinDeadline } from '../../lib/timers.shared.ts'
 import { safeToRerun } from '../../lib/replay.ts'
-import { errnoCode, inProcess, ignoring, meansNone } from '../../lib/errors.shared.ts'
+import { errnoCode, inProcess, ignoring, isMissing, meansNone } from '../../lib/errors.shared.ts'
 import type { TestHook } from '../../web/src/sdk/test-hook.ts'
 
 declare global {
@@ -38,7 +38,7 @@ export async function playwrightChromiums(
           ],
         ]
       : [join(home, '.cache/ms-playwright'), ['chrome-linux64/chrome']]
-  return (await readdir(cache).catch(() => []))
+  return ((await readdir(cache).catch(ignoring(isMissing))) ?? [])
     .filter((name) => name.startsWith('chromium-'))
     .toSorted((a, b) => b.localeCompare(a, 'en', { numeric: true }))
     .flatMap((name) => executables.map((executable) => join(cache, name, executable)))
@@ -70,6 +70,20 @@ export function screenshotFile(home: string, cwd: string, path?: string) {
       `path is where the PNG is saved and must end in .png, not ${JSON.stringify(path)}; pass the page to load as url, such as / (it opens @ultimate).`,
     )
   return resolve(cwd, path)
+}
+
+const droppedBrowserHint =
+  "The browser dropped its connection. If this repeats, a managed Mac's Chrome policy may disallow remote debugging (see extensions/browser/README.md): have the user run `npx playwright install chromium`, which Ultimate picks before Google Chrome; retrying does not fix it."
+
+const recordingsKeptMs = 30 * 24 * 60 * 60 * 1000
+
+export async function sweepRecordings(home: string, now = Date.now()) {
+  const dir = join(home, 'recordings')
+  for (const name of (await readdir(dir).catch(ignoring(isMissing))) ?? []) {
+    const recordedAtMs = Number(/^(\d{13})-/.exec(name)?.[1])
+    if (recordedAtMs && now - recordedAtMs > recordingsKeptMs)
+      await rm(join(dir, name), { recursive: true, force: true })
+  }
 }
 
 const stepTimeoutMs = 30_000
@@ -135,9 +149,16 @@ async function namingMatches(page: Page, selector: string, error: unknown): Prom
   )
   throw new Error(
     [
-      `${JSON.stringify(selector)} matches ${count} elements; a step needs exactly one. Scope it to one card or panel ('[data-entry-id="42"] button:has-text("Retry")'), or find the control with a ui query step. The matches:`,
-      ...shown.map((match, index) => `  ${index + 1}) ${match}`),
-      ...(count > shown.length ? [`  … and ${count - shown.length} more`] : []),
+      `${JSON.stringify(selector)} matches ${count} elements; a step needs exactly one. Pick one by its selector below, scope it to one card or panel ('[data-entry-id="42"] button:has-text("Retry")'), or find the control with a ui query step. The matches:`,
+      ...shown.map(
+        (match, index) =>
+          `  ${index + 1}) ${match}: ${JSON.stringify(`${selector} >> nth=${index}`)}`,
+      ),
+      ...(count > shown.length
+        ? [
+            `  … and ${count - shown.length} more: ${JSON.stringify(`${selector} >> nth=${shown.length}`)} to nth=${count - 1}`,
+          ]
+        : []),
     ].join('\n'),
   )
 }
@@ -310,6 +331,20 @@ export default function browserExtension(host: ExtensionHost) {
             ]),
           ),
           screenshot: opt(bool()),
+          record: opt(
+            bool({
+              description:
+                'Record the page as a WebM video from load to the last step; the result names the clip (Video: <path>), which watch_video can judge.',
+            }),
+          ),
+          slow: opt(
+            int({
+              minimum: 2,
+              maximum: 20,
+              description:
+                'Slow the CPU down this many times, like a slow phone, so a one-frame glitch lasts long enough to see. Only when asked.',
+            }),
+          ),
         }),
         async execute(args, api, context) {
           const waits = args.steps.reduce(
@@ -455,7 +490,13 @@ export default function browserExtension(host: ExtensionHost) {
                     if ('error' in outcome) throw new Error(outcome.error.replace(/^Error: /, ''))
                     value = outcome.result
                   }
-                } else value = await guard(page.evaluate(step.eval))
+                } else
+                  value = await guard(page.evaluate(step.eval)).catch((error: unknown) => {
+                    if (!String(error).includes('Execution context was destroyed')) throw error
+                    throw new Error(
+                      'The page reloaded or navigated while this eval ran, so its result is lost. Wait for the state you need with an until step ({ui: label, is}, {entry: kind}, {event: name}) and eval after it; an eval never waits.',
+                    )
+                  })
                 outcomes.push(
                   `Step ${index + 1}: OK${value === undefined ? '' : ` ${JSON.stringify(value)}`}`,
                 )
@@ -478,6 +519,8 @@ export default function browserExtension(host: ExtensionHost) {
       height?: number
       theme?: 'light' | 'dark'
       timeoutMs?: number
+      record?: boolean
+      slow?: number
     },
     waits: number,
     api: { output(text: string): void; env?: { cwd: string } },
@@ -553,23 +596,38 @@ export default function browserExtension(host: ExtensionHost) {
             })
             return browser
           })
-          .catch((error) => {
+          .catch((error: unknown) => {
             if (state.launched === launched) state.launched = undefined
-            throw error
+            throw String(error).includes('Chromium sandboxing failed')
+              ? new Error(
+                  `${String(error)}\nThis machine cannot run Chromium's sandbox (on Ubuntu, AppArmor's kernel.apparmor_restrict_unprivileged_userns=1 blocks it). Have the user restart the Ultimate host with ULTIMATE_CHROMIUM_SANDBOX=0 (see SECURITY.md), or allow user namespaces for Chromium; launching your own browser does not fix it.`,
+                )
+              : error
           })
         state.launched = launched
       }
       const browser = await within(coldLaunchAndPageSetupMs, state.launched)
       context.abortSignal?.throwIfAborted()
+      const viewport = { width: args.width ?? 1440, height: args.height ?? 900 }
+      const recordings = join(host.home, 'recordings', `${Date.now()}-${randomUUID()}`)
+      if (args.record) await sweepRecordings(host.home)
       isolated = await within(
         coldLaunchAndPageSetupMs,
         browser.newContext({
-          viewport: { width: args.width ?? 1440, height: args.height ?? 900 },
+          viewport,
           colorScheme: args.theme,
+          ...(args.record ? { recordVideo: { dir: recordings, size: viewport } } : {}),
         }),
       )
       context.abortSignal?.addEventListener('abort', abort, { once: true })
       page = await within(coldLaunchAndPageSetupMs, isolated.newPage())
+      if (args.slow)
+        await within(
+          coldLaunchAndPageSetupMs,
+          isolated
+            .newCDPSession(page)
+            .then((cdp) => cdp.send('Emulation.setCPUThrottlingRate', { rate: args.slow! })),
+        )
       deadline = Date.now() + totalMs
       page.setDefaultTimeout(stepMs)
       page.setDefaultNavigationTimeout(stepMs)
@@ -609,6 +667,12 @@ export default function browserExtension(host: ExtensionHost) {
         )),
       )
       context.abortSignal?.throwIfAborted()
+      const video = args.record ? page.video() : null
+      if (video) {
+        await closeContextOrRelaunchBrowser(isolated)
+        isolated = undefined
+        outcomes.push(`Video: ${await within(closeTimeoutMs, video.path())}`)
+      }
       return {
         structuredOutput: {
           title,
@@ -635,10 +699,22 @@ export default function browserExtension(host: ExtensionHost) {
       }
     } catch (error) {
       const notSent = page && !context.abortSignal?.aborted ? await sendUnsavedUiState(page) : []
+      const dropped =
+        !context.abortSignal?.aborted &&
+        isolated?.browser()?.isConnected() === false &&
+        String(error).includes('Target page, context or browser has been closed')
       return {
         isError: true,
         output: [
-          { type: 'text' as const, text: [String(error), ...outcomes, ...notSent].join('\n') },
+          {
+            type: 'text' as const,
+            text: [
+              String(error),
+              ...(dropped ? [droppedBrowserHint] : []),
+              ...outcomes,
+              ...notSent,
+            ].join('\n'),
+          },
         ],
       }
     } finally {

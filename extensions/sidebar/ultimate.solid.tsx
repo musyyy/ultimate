@@ -2,9 +2,9 @@ import { Pause } from '@lucide/solid'
 import { createMemo, Show } from 'solid-js'
 import { Button } from '@/components/ui/button.solid.tsx'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip.solid.tsx'
-import { useProvided, cn, ParkedRuns, ROOT, useDocOf, useTasks } from '@/sdk/solid'
+import { useProvided, cn, ParkedRuns, ROOT, useDocOf } from '@/sdk/solid'
 import { OverviewDoc } from '../conversations/refs.ts'
-import { AgentMark, ConversationPhase } from '../conversations/ui.solid.tsx'
+import { AgentMark } from '../conversations/ui.solid.tsx'
 import { MessagesDoc } from '../messages/refs.ts'
 import {
   conversationState,
@@ -21,15 +21,12 @@ import { StandingDoc } from '../subagents/refs.ts'
 import { talkToUltimate } from '../subagents/ui.solid.tsx'
 import { shell, useShownId, useSurface } from './state.solid.tsx'
 
-export const workingWord = (phase?: { word: string; waiting: boolean }) =>
-  phase && !phase.waiting ? phase.word : 'working'
-
 export function UltimateWordmark() {
   return (
     <Tooltip>
       <TooltipTrigger
         aria-label="Talk to @ultimate"
-        class="flex h-6 shrink-0 items-center gap-2 rounded-sm px-1.5 font-sans text-[11px] font-semibold tracking-[0.28em] text-brand transition-colors outline-none hover:bg-accent focus-visible:ring-1 focus-visible:ring-ring"
+        class="flex h-6 shrink-0 items-center gap-2 rounded-sm px-1.5 font-sans text-[0.6875rem] font-semibold tracking-[0.28em] text-brand transition-colors outline-none hover:bg-accent focus-visible:ring-1 focus-visible:ring-ring"
         data-ui="wordmark"
         onClick={() => void talkToUltimate(shell)}
         render={(trigger) => <Button {...trigger} size={null} variant={null} />}
@@ -46,7 +43,6 @@ export function UltimateButton() {
   const standing = useDocOf(() => ROOT, StandingDoc)
   const id = () => standing()?.ultimate
   const timers = useProvided(WaitTimers, () => null)
-  const tasks = useTasks()
   const messages = useDocOf(() => ROOT, MessagesDoc)
   const log = () => messages() ?? emptyMessages
   const overview = useDocOf(() => ROOT, OverviewDoc)
@@ -55,29 +51,18 @@ export function UltimateButton() {
   const underway = useUnderway()
   const paused = () => id() !== undefined && parked()?.has(id()!) === true
   const runState = () => overview()?.conversations[id() ?? -1]?.runState
-  const working = createMemo(
-    () =>
-      id() !== undefined &&
-      !paused() &&
-      (runState() === 'working' ||
-        Object.values(tasks()?.tasks ?? {}).some(
-          (task) => !task.background && task.conversationId === id(),
-        )),
-  )
   const facts = createMemo(() => ({
     id: id() ?? -1,
     kind: 'primary' as const,
     runState: runState(),
-    busy: working() || (!paused() && underway(id() ?? -1)),
+    busy: !paused() && underway(id() ?? -1) !== undefined,
     parked: paused(),
   }))
   const state = createMemo(() => conversationState(facts(), log(), timers()))
   const waiting = createMemo(() => waitingOnUser(log()))
-  const phase = useProvided(ConversationPhase, () => (working() ? id() : undefined))
-  const word = () => workingWord(phase())
   const label = () =>
     state() === 'working'
-      ? word()
+      ? 'working'
       : stateWord(state(), waiting(), waitLabel(conversationWait(facts(), log(), timers())))
   const active = () => id() !== undefined && shown() === id() && surface() === 'agent'
   return (
@@ -87,7 +72,7 @@ export function UltimateButton() {
           aria-current={active() ? 'page' : undefined}
           aria-label={`Open @ultimate on mobile (${label()})`}
           class={cn(
-            'flex size-9 shrink-0 items-center justify-center rounded-md text-[11.5px] font-normal transition-colors outline-none hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring',
+            'flex size-9 shrink-0 items-center justify-center rounded-md text-[0.7188rem] font-normal transition-colors outline-none hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring',
             active() && 'text-foreground',
           )}
           data-ui="ultimate-button"

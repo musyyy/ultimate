@@ -62,6 +62,10 @@ function blockedBy(agent: AgentState, models: ModelsResponse | undefined): strin
   const found = models?.models.find(
     (candidate) => candidate.provider === model.provider && candidate.id === model.modelId,
   )
+  const goneFromRegisteredProvider =
+    !found && models?.providers.some((provider) => provider.id === model.provider)
+  if (goneFromRegisteredProvider)
+    return `${model.provider}/${model.modelId} no longer exists. Pick a model.`
   if (models && !found?.available)
     return `${model.provider}/${model.modelId} is not available. Log in to ${model.provider}.`
   return undefined
@@ -126,7 +130,7 @@ function Inbox(props: { items: readonly InboxItem[] }) {
   }
   return (
     <Show when={queued().length > 0}>
-      <div class="mb-2 font-mono text-[12px]">
+      <div class="mb-2 font-mono text-[0.75rem]">
         <div class="max-h-40 space-y-1 overflow-y-auto">
           <For each={queued()} keyed={(item) => item.id}>
             {(item) => {
@@ -169,7 +173,7 @@ function Inbox(props: { items: readonly InboxItem[] }) {
           </For>
         </div>
         <Show when={queued().some((item) => isUserPrompt(item, login()))}>
-          <div class="mt-0.5 flex justify-end text-[11px] text-muted-foreground/70 pointer-coarse:hidden">
+          <div class="mt-0.5 flex justify-end text-[0.6875rem] text-muted-foreground/70 pointer-coarse:hidden">
             <span>
               <Kbd>↑</Kbd> edit queued
             </span>
@@ -346,7 +350,7 @@ function ComposerEditor(props: { dock?: boolean }) {
     >
       <Show when={!props.dock}>
         <div
-          class="relative flex min-w-0 items-center gap-2 pb-1.5 font-mono text-[11px] empty:hidden"
+          class="relative flex min-w-0 items-center gap-2 pb-1.5 font-mono text-[0.6875rem] empty:hidden"
           data-ui="composer-top"
         >
           <Slot fallback={failed} name="composer.top" />
@@ -384,8 +388,8 @@ function ComposerEditor(props: { dock?: boolean }) {
         draft={id()}
         hint={
           <Show when={busy() && !target()}>
-            <span class="pointer-coarse:hidden">
-              <Kbd>↵</Kbd> steer · <Kbd>{alt} ↵</Kbd> follow-up · <Kbd>esc</Kbd> stop
+            <span class="group-has-[:placeholder-shown]/keel:hidden pointer-coarse:hidden @max-md:hidden">
+              <Kbd>↵</Kbd> steer · <Kbd>{alt} ↵</Kbd> follow-up
             </span>
           </Show>
         }
@@ -410,7 +414,7 @@ function ComposerEditor(props: { dock?: boolean }) {
         when={foldStatus()}
         keyed
         fallback={
-          <div class="flex items-center gap-3 overflow-hidden pt-1.5 font-mono text-[11px] whitespace-nowrap text-muted-foreground empty:hidden">
+          <div class="flex items-center gap-3 overflow-hidden pt-1.5 font-mono text-[0.6875rem] whitespace-nowrap text-muted-foreground empty:hidden">
             {status()}
           </div>
         }

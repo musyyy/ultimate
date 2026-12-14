@@ -6,7 +6,7 @@ export function calmLine(project: RunningProject) {
   return [
     `${project.busy} running`,
     project.idle !== undefined && `${project.idle} idle`,
-    project.questions !== undefined && plural(project.questions, 'question'),
+    project.waiting !== undefined && `${project.waiting} waiting`,
   ]
     .filter(Boolean)
     .join(' · ')
@@ -15,7 +15,6 @@ export function calmLine(project: RunningProject) {
 export function problemLine(project: RunningProject) {
   const parts = [
     project.failed && `${project.failed} failed`,
-    ...(project.failingProviders ?? []).map((provider) => `${provider} failing`),
     project.behind && `${project.behind} behind`,
     project.brokenExtensions && plural(project.brokenExtensions, 'broken extension'),
   ].filter(Boolean)

@@ -1,4 +1,4 @@
-import type { ConversationId } from '@earendil-works/pi-durable'
+import type { ConversationId, JsonObject } from '@earendil-works/pi-durable'
 import { randomUUID } from 'node:crypto'
 import { readFile, rm } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
@@ -27,7 +27,7 @@ import {
   createWriteTool,
 } from '@earendil-works/pi-durable/tools'
 import { formatDuration } from '../../lib/format.shared.ts'
-import { git } from '../../lib/git.ts'
+import { git, inWorkTree } from '../../lib/git.ts'
 import type { ExtensionHost } from '../../server/extensions.ts'
 import { implementAction } from '../../lib/actions.ts'
 import { watchSteer } from '../../lib/steer.ts'
@@ -37,15 +37,17 @@ import {
   CancelAction,
   CancelledDoc,
   Committed,
+  EditorUrlAction,
+  SetEditorUrlAction,
 } from './refs.ts'
+import { readSettings, updateSettings, userSettingsPath } from '../../lib/settings.ts'
 import { Concluded, ConversationsApi } from '../conversations/api.ts'
 import { defineEffect } from '../../lib/effect.ts'
-import { BackgroundGroups } from './api.ts'
+import { BackgroundGroups, PendingWork } from './api.ts'
 import {
   dropHostNodeEnv,
   forgetCommand,
   forgetStarted,
-  logTail,
   recordStarted,
   startBackground,
   type Started,
@@ -55,13 +57,45 @@ import {
   type Swept,
   takeStarted,
 } from './background.ts'
+import { logTail } from '../../lib/log-tail.ts'
 import { checkpointEvery } from '../../shared/checkpoint.ts'
-import { inProcess } from '../../lib/errors.shared.ts'
+import { ignoring, inProcess, isMissing, settled } from '../../lib/errors.shared.ts'
 import { getOrThrow } from '@earendil-works/pi-durable/env'
-import { bashRefusal, readRefusal } from './refusals.ts'
+import { bashRefusal, readRefusal, urlReadRefusal } from './refusals.ts'
 import { createsExtension, skillHints, SkillHints } from './skill-hints.ts'
 
 const homesOf = (userHome: string) => [...new Set([userHome, homedir()])]
+
+const fileTurns = new Map<string, Promise<unknown>>()
+async function inFileTurn<T>(
+  api: ToolExecutionApi,
+  path: string,
+  context: Context,
+  run: () => Promise<T>,
+): Promise<T> {
+  if (!api.env) return run()
+  const key = getOrThrow(await api.env.absolutePath(path.replace(/^@/, ''), context))
+  const turn = settled(fileTurns.get(key) ?? Promise.resolve()).then(run)
+  fileTurns.set(key, turn)
+  try {
+    return await turn
+  } finally {
+    if (fileTurns.get(key) === turn) fileTurns.delete(key)
+  }
+}
+
+async function refuseSecretStore(
+  path: string,
+  api: ToolExecutionApi,
+  context: Context,
+  userHome: string,
+) {
+  if (!api.env) throw new Error('No execution environment is configured')
+  const opened = getOrThrow(await api.env.absolutePath(path.replace(/^@/, ''), context))
+  const refused = readRefusal(opened, homesOf(userHome))
+  if (refused) throw new Error(refused)
+  return opened
+}
 
 function refusingSecretReads(
   read: ReturnType<typeof createReadTool>,
@@ -71,11 +105,12 @@ function refusingSecretReads(
   return defineTool({
     ...read,
     async execute(args, api, context) {
-      if (!api.env) throw new Error('No execution environment is configured')
-      const opened = getOrThrow(await api.env.absolutePath(args.path.replace(/^@/, ''), context))
-      const refused = readRefusal(opened, homesOf(userHome))
-      if (refused) throw new Error(refused)
-      const result = await read.execute(args, api, context)
+      const url = urlReadRefusal(args.path)
+      if (url) throw new Error(url)
+      const opened = await refuseSecretStore(args.path, api, context, userHome)
+      const result = await inFileTurn(api, args.path, context, () =>
+        read.execute(args, api, context),
+      )
       if (!result.kind && !result.isError) await recordRead(opened, api, context)
       return result
     },
@@ -85,12 +120,16 @@ function refusingSecretReads(
 function withEditAdvice(
   edit: ReturnType<typeof createEditTool>,
   hints: ReturnType<typeof skillHints>,
+  userHome: string,
 ) {
   return defineTool({
     ...edit,
     async execute(args, api, context) {
+      await refuseSecretStore(args.path, api, context, userHome)
       try {
-        const result = await edit.execute(args, api, context)
+        const result = await inFileTurn(api, args.path, context, () =>
+          edit.execute(args, api, context),
+        )
         return hints.afterChange(result, args.path, false, api, context)
       } catch (error) {
         if (error instanceof Error && error.message.startsWith('Could not find'))
@@ -111,8 +150,10 @@ function defaultBashTimeout() {
   return seconds
 }
 
+const backgroundHint =
+  'For a server or a long run (a full test suite, a build), pass `background: true` instead: the call returns at once and the exit wakes you.'
 const bashTripwireMessage = (seconds: number) =>
-  `Tripwire: bash ran past the ${seconds} s default limit and was stopped. Pass timeout for longer commands.`
+  `Tripwire: bash ran past the ${seconds} s default limit and was stopped. ${backgroundHint} Otherwise pass a longer timeout.`
 
 const hookRepoFields = `"$(git symbolic-ref -q --short HEAD)" "$(git rev-parse --show-toplevel)" "$(git rev-parse --path-format=absolute --git-common-dir)"`
 const logCommit = `printf 'commit\\t%s\\t%s\\t%s\\t%s\\n' "$(git rev-parse HEAD)" ${hookRepoFields} 2>/dev/null >> "$ULTIMATE_COMMIT_LOG" || true #`
@@ -129,9 +170,8 @@ export async function prepareBash(
   api: Pick<ToolExecutionApi, 'conversationId'>,
   log?: string,
 ) {
-  const worktree = await git(execution.cwd, 'rev-parse', '--show-toplevel').catch(() => '')
-  if (!worktree.trim()) return
-  execution.env.ULTIMATE_COMMIT_WORKTREE = worktree.trim()
+  if (!(await inWorkTree(execution.cwd))) return
+  execution.env.ULTIMATE_COMMIT_WORKTREE = await git(execution.cwd, 'rev-parse', '--show-toplevel')
   let count = Number(process.env.GIT_CONFIG_COUNT ?? 0)
   for (const [event, command] of Object.entries(nonBlockingGitHooks(api.conversationId))) {
     execution.env[`GIT_CONFIG_KEY_${count}`] = `hook.ultimate-${event}.event`
@@ -164,7 +204,7 @@ const DurableCancellations = defineDoc<{ calls: Record<string, number> }>({
   fork: 'initial',
   initial: () => ({ calls: {} }),
 })
-export const docs = [DurableCancellations, BackgroundGroups, SkillHints]
+export const docs = [DurableCancellations, BackgroundGroups, PendingWork, SkillHints]
 
 async function untilStopped(
   run: (context: Context) => Promise<ToolExecutionResult | ToolPark>,
@@ -214,8 +254,33 @@ async function untilStopped(
   }
 }
 
-export const userActions = ['cancel']
+const editorUrl = (settings: JsonObject) => {
+  const editor = settings.editor
+  const url = editor && typeof editor === 'object' && !Array.isArray(editor) && editor.openUrl
+  return typeof url === 'string' && url ? url : null
+}
+
 export const actions = {
+  'editor-url': implementAction(EditorUrlAction, async (_args, { host }) =>
+    editorUrl(await readSettings(userSettingsPath(host.userHome))),
+  ),
+  'set-editor-url': implementAction(SetEditorUrlAction, async (args, { host }) => {
+    const url = args && typeof args === 'object' && !Array.isArray(args) ? args.url : undefined
+    if (typeof url !== 'string') throw new Error('url must be a string, empty to turn links off')
+    if (url.trim() && !url.includes('{path}'))
+      throw new Error('The URL needs {path}, e.g. zed://file{path}:{line}:{column}')
+    let saved: string | null = null
+    await updateSettings(userSettingsPath(host.userHome), (settings) => {
+      const editor = settings.editor ?? {}
+      if (typeof editor !== 'object' || Array.isArray(editor))
+        throw new Error('"editor" in ~/.ultimate/settings.json must be an object')
+      if (url.trim()) editor.openUrl = url.trim()
+      else delete editor.openUrl
+      settings.editor = editor
+      saved = editorUrl(settings)
+    })
+    return saved
+  }),
   cancel: implementAction(CancelAction, async (args, { host, conversationId }) => {
     const callId =
       args && typeof args === 'object' && !Array.isArray(args) ? args.callId : undefined
@@ -247,7 +312,8 @@ type Made = {
 }
 
 async function madeCommits(path: string, conversation: ConversationId) {
-  const log = await readFile(path, 'utf8').catch(() => '')
+  const log = await readFile(path, 'utf8').catch(ignoring(isMissing))
+  if (log === undefined) return []
   await rm(path, { force: true })
   const made = new Map<string, Made>()
   const merges = new Map<string, string>()
@@ -275,7 +341,7 @@ async function madeCommits(path: string, conversation: ConversationId) {
       '--no-walk=unsorted',
       '--format=%H%x00%P%x00%s%x1e',
       ...commits.map((commit) => commit.sha),
-    ).catch(() => '')
+    )
     const details = new Map(
       shown
         .split('\x1e')
@@ -326,8 +392,11 @@ export default function codingTools(
   const advisedWrite = defineTool({
     ...write,
     async execute(args, api, context) {
+      await refuseSecretStore(args.path, api, context, host.userHome)
       const newExtension = await createsExtension(args.path, api, context)
-      const result = await write.execute(args, api, context)
+      const result = await inFileTurn(api, args.path, context, () =>
+        write.execute(args, api, context),
+      )
       return hints.afterChange(result, args.path, newExtension, api, context)
     },
   })
@@ -534,15 +603,15 @@ export default function codingTools(
     tools: [
       refusingSecretReads(createReadTool({ images: host.images }), host.userHome, hints.read),
       { ...advisedWrite, callers: ['model'] },
-      { ...withEditAdvice(createEditTool(), hints), callers: ['model'] },
+      { ...withEditAdvice(createEditTool(), hints, host.userHome), callers: ['model'] },
       tracedBashTool,
     ] as ToolRegistration[],
     wraps: [
       wrapTool(createBashTool(), (bash) => ({
         ...bash,
         async execute(args, api, context) {
-          if (args.timeout !== undefined) return bash.execute(args, api, context)
-          const timeout = defaultBashTimeout()
+          const explicit = args.timeout !== undefined
+          const timeout = args.timeout ?? defaultBashTimeout()
           try {
             return await bash.execute({ ...args, timeout }, api, context)
           } catch (error) {
@@ -550,7 +619,10 @@ export default function codingTools(
               error instanceof Error &&
               /^Command timed out after [\d.e+-]+ seconds$/.test(error.message)
             )
-              throw new Error(bashTripwireMessage(timeout), { cause: error })
+              throw new Error(
+                explicit ? `${error.message}. ${backgroundHint}` : bashTripwireMessage(timeout),
+                { cause: error },
+              )
             throw error
           }
         },

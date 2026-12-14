@@ -1,4 +1,4 @@
-import { parseEntryId, offsetEntryId } from '../../lib/ids.shared.ts'
+import { parseEntryId, parseTaskId, offsetEntryId } from '../../lib/ids.shared.ts'
 import type {
   ConversationId,
   Cursor,
@@ -16,25 +16,25 @@ import {
   defineExtension,
   defineTask,
   GenerationTask,
+  hook,
   LiveDoc,
   ROOT_CONVERSATION_ID,
 } from '@earendil-works/pi-durable'
 import type { ExtensionHost } from '../../server/extensions.ts'
 import { rateLimited } from '../../lib/rate-limit.ts'
+import { expiredCredential } from '../../lib/expired-credential.ts'
 import { Messages } from '../messages/api.ts'
 import type { Message } from '../messages/api.ts'
-import { ChildFailures, Standing, SubagentsApi } from '../subagents/api.ts'
-import { Roots, Tally } from '../lineage/api.ts'
+import { ChildFailures, Standing } from '../subagents/api.ts'
+import { RunFailed } from '../inbox/api.ts'
 import { WatchdogApi } from './api.ts'
 import type { ReportedFailure } from './api.ts'
 import type { Failure } from './refs.ts'
-import { FailureEntry, StandingFailureEntry } from './entries.shared.ts'
+import { FailureEntry, LeftOutEntry, StandingFailureEntry } from './entries.shared.ts'
+import { isRefusal, leaveOutSinceLastAnswer, REFUSAL_HINT } from './refusal.ts'
 import { checkpointEvery } from '../../shared/checkpoint.ts'
-
-async function isTally(tx: Tx, id: ConversationId) {
-  if (!(await tx.doc(Roots, ROOT_CONVERSATION_ID)).roots.includes(id)) return false
-  return (await tx.doc(Tally, id)).since !== undefined
-}
+import { createWake } from './wake.ts'
+import type { Wake } from './wake.ts'
 
 export const RETRY_DELAYS_MS = [60_000, 5 * 60_000, 15 * 60_000, 30 * 60_000]
 export const FAILURE_LIMIT = 20
@@ -57,7 +57,7 @@ const Reported = defineDoc<{ failures: ReportedFailure[] }>({
   initial: () => ({ failures: [] }),
 })
 
-const Receipts = defineDoc<{ highWater?: number; tasks: Record<string, true> }>({
+const Receipts = defineDoc<ReceiptsDocState>({
   kind: 'watchdog.receipts',
   version: 1,
   scope: 'conversation',
@@ -120,6 +120,7 @@ async function lastErrorBeforeNextGeneration(tx: Tx, task: Generation, next?: Ge
 }
 
 export function diagnose(error: string, assistant?: AssistantMessage) {
+  if (assistant && isRefusal(assistant)) return { hint: REFUSAL_HINT, temporary: false }
   if (rateLimited(error))
     return {
       hint: 'Still rate limited after Pi’s retries; once the limit resets (or the agent has another model), resume this conversation with a message',
@@ -142,6 +143,12 @@ export function diagnose(error: string, assistant?: AssistantMessage) {
       temporary: false,
     }
   const provider = /OAuth refresh failed for ([\w-]+)/i.exec(error)?.[1] ?? assistant?.provider
+  const expired = expiredCredential(error)
+  if (expired)
+    return {
+      hint: `The ${provider ?? 'provider'} credential expired, so every retry fails the same way: ${expired.renewAt ? `generate a new one at ${expired.renewAt}` : `log in to ${provider ?? 'the provider'} again (⌘K → Log in to a provider)`}, then resume this conversation with a message`,
+      temporary: false,
+    }
   if (/OAuth refresh failed|invalid_grant/i.test(error))
     return {
       hint: `Log in to ${provider ?? 'the provider'} again: ⌘K → Log in to a provider`,
@@ -155,10 +162,25 @@ export function diagnose(error: string, assistant?: AssistantMessage) {
   }
 }
 
-async function retriesBefore(tx: Tx, recipient: ConversationId, runInputs: SubmissionRecord[]) {
+const STALL = /^Model stream stalled: (\S+) (.+) for (\d+) s/
+
+function repeatedStall(error: string, previous?: string) {
+  const stall = STALL.exec(error)
+  if (!stall || error !== previous) return undefined
+  return {
+    hint: `${stall[1]} stalled twice in a row (${stall[2]} for ${stall[3]} s), so the watchdog stopped continuing it. This is a provider stall, not a login problem: switch this conversation to another model, or resume it with a message once ${stall[1]} answers again`,
+    temporary: false,
+  }
+}
+
+async function continuedFrom(
+  tx: Tx,
+  recipient: ConversationId,
+  runInputs: SubmissionRecord[],
+): Promise<{ retries: number; previous?: string }> {
   const continued = runInputs.map(continuedFailure).find((id) => id !== undefined)
-  if (continued === undefined) return 0
-  if (!Number.isInteger(continued)) return 1
+  if (continued === undefined) return { retries: 0 }
+  if (!Number.isInteger(continued)) return { retries: 1 }
   let cursor: Cursor | undefined
   do {
     const page = await tx.scanTasks(
@@ -169,17 +191,26 @@ async function retriesBefore(tx: Tx, recipient: ConversationId, runInputs: Submi
     const previous = page.items.find(
       (task) => (task.input as { failedTask?: number }).failedTask === continued,
     )
-    if (previous) return retriesOf(previous.input as { retried: boolean; retries?: number }) + 1
+    if (previous) {
+      const input = previous.input as WatchdogInput
+      return input.cutOffBySleep
+        ? { retries: retriesOf(input) }
+        : { retries: retriesOf(input) + 1, previous: input.error }
+    }
     cursor = page.next
   } while (cursor)
   const continuationOfAnUnknownFailureReportsRatherThanLoops = RETRY_DELAYS_MS.length
-  return continuationOfAnUnknownFailureReportsRatherThanLoops
+  return { retries: continuationOfAnUnknownFailureReportsRatherThanLoops }
 }
 
 type Generation = TaskRecord<JsonValue, JsonValue, JsonValue>
 const sharedOrderTaskEntryBoundary = (id: Generation['id']) => parseEntryId(Number(id))
 
-type ReceiptsDocState = { highWater?: number; tasks: Record<string, true> }
+type ReceiptsDocState = {
+  highWater?: number
+  tasks: Record<string, true>
+  pending?: Record<string, true>
+}
 
 function pruneReceipts(receipts: ReceiptsDocState) {
   if (receipts.highWater === undefined) return
@@ -187,10 +218,22 @@ function pruneReceipts(receipts: ReceiptsDocState) {
     if (Number(id) <= receipts.highWater) delete receipts.tasks[id]
 }
 
-function advanceCompletedPrefixWatermark(receipts: ReceiptsDocState, tasks: Generation[]) {
+const handled = (receipts: ReceiptsDocState, id: Generation['id']) =>
+  receipts.tasks[String(id)] ||
+  (id <= (receipts.highWater ?? Infinity) && !receipts.pending?.[String(id)])
+
+function markHandled(receipts: ReceiptsDocState, id: Generation['id']) {
+  receipts.tasks[String(id)] = true
+  if (receipts.pending) delete receipts.pending[String(id)]
+}
+
+function advanceWatermark(receipts: ReceiptsDocState, tasks: readonly Generation[]) {
   for (const task of tasks) {
-    if (task.state.status !== 'terminal') break
     receipts.highWater = task.id
+    if (task.state.status !== 'terminal' && !receipts.tasks[String(task.id)]) {
+      receipts.pending ??= {}
+      receipts.pending[String(task.id)] = true
+    }
   }
   pruneReceipts(receipts)
 }
@@ -247,10 +290,13 @@ type WatchdogInput = Failure & {
   temporary: boolean
   until: number
   delivery?: true
+  cutOffBySleep?: true
 }
 
-export default function watchdog(host: ExtensionHost) {
-  const subagents = host.need(SubagentsApi)
+export const WAKE_POLL_MS = 60_000
+export const SLEEP_CUTS_OFF_WITHIN_MS = 10 * 60_000
+
+export default function watchdog(host: ExtensionHost, wake: Wake = createWake()) {
   const Watchdog = defineTask<
     WatchdogInput,
     { phase: 'wait' } | { phase: 'retry' } | { phase: 'report' },
@@ -259,7 +305,10 @@ export default function watchdog(host: ExtensionHost) {
     name: 'watchdog.failure',
     version: 1,
     initial: (input) => ({
-      phase: input.temporary && retriesOf(input) < RETRY_DELAYS_MS.length ? 'wait' : 'report',
+      phase:
+        input.cutOffBySleep || (input.temporary && retriesOf(input) < RETRY_DELAYS_MS.length)
+          ? 'wait'
+          : 'report',
     }),
     phases: {
       wait: (task, runtime, ctx) => runtime.sleepUntil(task.input.until, { phase: 'retry' }, ctx),
@@ -285,7 +334,10 @@ export default function watchdog(host: ExtensionHost) {
             (await tx.doc(LiveDoc, child.id)).run !== undefined ||
             (newest !== undefined && newest.id > failedTask)
         }, ctx)
-        if (!retryAlreadySubmitted && !movedOn)
+        if (!retryAlreadySubmitted && !movedOn) {
+          const now = runtime.now()
+          if (wake.asleep(now, now))
+            return runtime.sleepUntil(now + WAKE_POLL_MS, { phase: 'retry' }, ctx)
           await child.submit(
             {
               type: 'input',
@@ -295,6 +347,7 @@ export default function watchdog(host: ExtensionHost) {
             },
             ctx,
           )
+        }
         await runtime.commit(() => terminal, ctx)
       },
       report: async (task, runtime, ctx) => {
@@ -334,6 +387,11 @@ export default function watchdog(host: ExtensionHost) {
           )
         }
         await runtime.commit(async (tx) => {
+          await host.emit(tx, RunFailed, {
+            text: `#${conversation} "${title}" failed: ${error}`,
+            owner: recipient === conversation && !task.input.delivery ? 'user' : 'ultimate',
+            conversation,
+          })
           const reported = await tx.doc(Reported, ROOT_CONVERSATION_ID)
           reported.failures.push({
             ...data,
@@ -341,7 +399,6 @@ export default function watchdog(host: ExtensionHost) {
           })
           reported.failures.sort((a, b) => b.at - a.at)
           reported.failures.splice(FAILURE_LIMIT)
-          await subagents.giveUp(tx, recipient, conversation)
           return terminal
         }, ctx)
       },
@@ -353,15 +410,12 @@ export default function watchdog(host: ExtensionHost) {
   async function detectFaultedDelivery(task: TaskRecord<JsonValue, JsonValue, JsonValue>) {
     await host.harness().commit(async (tx) => {
       const receipts = await tx.doc(Receipts, ROOT_CONVERSATION_ID)
-      if (task.id <= (receipts.highWater ?? Infinity) || receipts.tasks[String(task.id)]) return
-      receipts.tasks[String(task.id)] = true
+      if (handled(receipts, task.id)) return
+      markHandled(receipts, task.id)
       if (task.state.status !== 'terminal' || task.state.outcome.status !== 'faulted') return
       const { message } = task.input as { message: Message }
       const ultimate = (await tx.doc(Standing, ROOT_CONVERSATION_ID)).ultimate
-      const recipient =
-        typeof message.from === 'number' && !(await isTally(tx, message.from))
-          ? message.from
-          : ultimate
+      const recipient = typeof message.from === 'number' ? message.from : ultimate
       if (recipient === undefined)
         throw new Error('Watchdog needs @ultimate to report a faulted message delivery')
       const conversation = typeof message.to === 'number' ? message.to : recipient
@@ -408,7 +462,7 @@ export default function watchdog(host: ExtensionHost) {
     }
     await host.harness().commit(async (tx) => {
       const receipts = await tx.doc(Receipts, ROOT_CONVERSATION_ID)
-      if (task.id <= (receipts.highWater ?? Infinity) || receipts.tasks[String(task.id)]) return
+      if (handled(receipts, task.id)) return
       const info = await details(tx, host.metadata, task)
       const runInputs = submissions.filter(
         (input) =>
@@ -416,7 +470,7 @@ export default function watchdog(host: ExtensionHost) {
           input.entry !== undefined &&
           (inputs !== undefined || (input.entry > info.lower && input.entry <= info.upper)),
       )
-      receipts.tasks[String(task.id)] = true
+      markHandled(receipts, task.id)
       const messages = (await tx.doc(Messages, ROOT_CONVERSATION_ID)).messages
       if (
         runInputs.some((input) => {
@@ -434,13 +488,22 @@ export default function watchdog(host: ExtensionHost) {
       const child = (await tx.conversation(task.conversationId))!
       const ultimate = (await tx.doc(Standing, ROOT_CONVERSATION_ID)).ultimate
       const owner = child.owner?.conversationId
-      const recipient = owner !== undefined && !(await isTally(tx, owner)) ? owner : ultimate
+      const recipient = owner ?? ultimate
       if (recipient === undefined)
         throw new Error('Watchdog needs @ultimate to report a failed run')
       if (task.state.status !== 'terminal' || task.state.outcome.status !== 'failed') return
       const error = task.state.outcome.error.message
-      const { hint, temporary } = diagnose(error, info.assistant)
-      const retries = await retriesBefore(tx, recipient, runInputs)
+      const end = task.endedAt ?? Date.now()
+      const providerError =
+        (task.state.outcome.error.detail as { reason?: string } | undefined)?.reason ===
+        'model_error'
+      const cutOffBySleep =
+        providerError &&
+        wake.asleep(Math.max(task.startedAt ?? end, end - SLEEP_CUTS_OFF_WITHIN_MS), end)
+      const { retries, previous } = await continuedFrom(tx, recipient, runInputs)
+      const { hint, temporary }: { hint?: string; temporary: boolean } = cutOffBySleep
+        ? { temporary: true }
+        : (repeatedStall(error, previous) ?? diagnose(error, info.assistant))
       await tx.createTask(
         Watchdog,
         {
@@ -454,7 +517,8 @@ export default function watchdog(host: ExtensionHost) {
           retried: retries > 0,
           retries,
           temporary,
-          until: (task.endedAt ?? Date.now()) + retryDelay(retries),
+          until: end + retryDelay(retries),
+          ...(cutOffBySleep ? { cutOffBySleep: true as const } : {}),
         },
         { conversationId: recipient, ownership: { kind: 'conversation' }, background: true },
       )
@@ -507,49 +571,74 @@ export default function watchdog(host: ExtensionHost) {
           .catch((error: unknown) => host.notice(`Watchdog recovery failed: ${String(error)}`))
       }
     })
+    const stopWake = wake.start()
     opened.defer(async () => {
       unsubscribe()
+      stopWake()
       await recovery
     })
-    const tasks = await host.harness().commit(async (tx) => {
+    const { scanned, rechecked } = await host.harness().commit(async (tx) => {
       const receipts = await tx.doc(Receipts, ROOT_CONVERSATION_ID)
       if (receipts.highWater === undefined) {
-        let newest = 0
-        let oldestUnfinishedTaskId = Infinity
+        receipts.highWater = 0
         let cursor: Cursor | undefined
         do {
           const page = await tx.scanTasks({}, 500, cursor)
-          for (const task of page.items) {
-            newest = task.id
-            if (task.state.status !== 'terminal')
-              oldestUnfinishedTaskId = Math.min(oldestUnfinishedTaskId, task.id)
-            const failurePredatesWatchdogInstallation = reportable(task)
-            if (failurePredatesWatchdogInstallation) receipts.tasks[String(task.id)] = true
-          }
+          advanceWatermark(receipts, page.items)
           cursor = page.next
         } while (cursor)
-        receipts.highWater =
-          oldestUnfinishedTaskId === Infinity ? newest : oldestUnfinishedTaskId - 1
-        pruneReceipts(receipts)
-        return []
+        return { scanned: [], rechecked: [] }
       }
-      const all = []
+      const found: Generation[] = []
       let cursor: Cursor | undefined
       do {
         const page = await tx.scanTasks({ order: 'descending' }, 500, cursor)
-        all.push(...page.items.filter((task) => task.id > receipts.highWater!))
+        found.push(...page.items.filter((task) => task.id > receipts.highWater!))
         cursor = (page.items.at(-1)?.id ?? 0) > receipts.highWater ? page.next : undefined
       } while (cursor)
-      return all.toReversed()
+      const due: Generation[] = []
+      for (const id of Object.keys(receipts.pending ?? {})) {
+        const task = await tx.task(parseTaskId(Number(id)))
+        if (task !== undefined && reportable(task)) due.push(task)
+      }
+      return { scanned: found.toReversed(), rechecked: due }
     }, context)
-    for (const task of tasks) await detect(task)
+    for (const task of [...scanned, ...rechecked]) await detect(task)
     await host.harness().commit(async (tx) => {
       const receipts = await tx.doc(Receipts, ROOT_CONVERSATION_ID)
-      advanceCompletedPrefixWatermark(receipts, tasks)
+      advanceWatermark(receipts, scanned)
+      const pending = receipts.pending
+      if (!pending) return
+      for (const id of Object.keys(pending)) {
+        const task = await tx.task(parseTaskId(Number(id)))
+        if (task === undefined || (task.state.status === 'terminal' && !reportable(task)))
+          delete pending[id]
+      }
     }, context)
   })
   return defineExtension({
     name: 'watchdog',
     tasks: [Watchdog],
+    hooks: [
+      hook(GenerationTask, {
+        async afterResponse(message, api, ctx) {
+          if (!isRefusal(message)) return
+          const once = `watchdog.left-out:${message.timestamp}`
+          if (await api.memo<boolean>(once, ctx)) return
+          const id = api.conversationId
+          const { entries } = await (await host.harness().conversation(id, ctx))!.context(ctx)
+          const edits = leaveOutSinceLastAnswer(entries)
+          if (edits.length)
+            await host.harness().commit(async (tx) => {
+              await tx.appendEntry(id, {
+                kind: LeftOutEntry.kind,
+                data: { entries: edits.map((edit) => edit.target) },
+                edits,
+              })
+            }, ctx)
+          await api.memo(once, true, ctx)
+        },
+      }),
+    ],
   })
 }

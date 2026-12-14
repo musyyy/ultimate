@@ -6,7 +6,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-/** The conversation as the endpoint sees it: the last message's role and text. */
+/** The conversation as the endpoint sees it: the last message's role and text, without the `sender` line. */
 export type Turn = { role: string; text: string }
 /** The next answer: text, optionally followed by one tool call. */
 export type Answer = { text?: string; tool?: { name: string; args: unknown } }

@@ -23,7 +23,7 @@ import type { ExtensionHost } from '../../server/extensions.ts'
 import { Mcp } from './api.ts'
 import { ReconnectAction, StatusAction } from './refs.ts'
 import type { McpServerStatus } from './refs.ts'
-import { rebuiltOnOpen } from '../../lib/errors.shared.ts'
+import { overshadowed, rebuiltOnOpen } from '../../lib/errors.shared.ts'
 
 export const reloadOnSettings = true
 export const pollActions = ['status']
@@ -161,7 +161,7 @@ const HARNESS_RESULT_BYTES = 50 * 1024
 const HARNESS_RESULT_LINES = 2000
 
 function listing(server: Server, match: string | undefined) {
-  const pattern = match === undefined ? undefined : new RegExp(match, 'i')
+  const pattern = match === undefined ? undefined : new RegExp(match.replace(/^\(\?i\)/, ''), 'i')
   const tools = server.tools.filter((tool) => pattern?.test(tool.name) ?? true)
   const head = `${server.name}: ${tools.length} tools${pattern ? ` match ${pattern}` : ''}. Call one with mcp {server, tool, args}.`
   const full = [
@@ -183,6 +183,39 @@ function listing(server: Server, match: string | undefined) {
   ].join('\n')
 }
 const schemaOf = (tool: Tool) => `${tool.name} input: ${JSON.stringify(tool.inputSchema)}`
+
+const NAMES_IN_HINT = 30
+const wordsOf = (name: string) => name.toLowerCase().split(/[^a-z0-9]+/)
+
+function toolNames(server: Server, tool: string) {
+  if (!server.tools.length) return `${server.name} lists no tools.`
+  const prefix = `${tool.split('_')[0]}_`
+  const backend = server.tools.filter((entry) => entry.name.startsWith(prefix))
+  const guessed = new Set(wordsOf(tool))
+  const shared = (name: string) => wordsOf(name).filter((word) => guessed.has(word)).length
+  const names = (backend.length ? backend : server.tools)
+    .map((entry) => entry.name)
+    .toSorted((a, b) => shared(b) - shared(a))
+  const more = names.length - NAMES_IN_HINT
+  return (
+    `${server.name} lists no tool ${tool}. ${backend.length ? `Its ${prefix} tools` : 'Its tools'}: ` +
+    names.slice(0, NAMES_IN_HINT).join(', ') +
+    (more > 0
+      ? `, and ${more} more: mcp {server: "${server.name}"${backend.length ? `, match: "^${prefix}"` : ''}} lists them all.`
+      : '.')
+  )
+}
+
+async function toolHint(server: Server, client: McpClient, tool: string, signal?: AbortSignal) {
+  const find = () => server.tools.find((entry) => entry.name === tool)
+  const listed = find()
+  if (listed) return schemaOf(listed)
+  const listedSinceTheGuess = await client.listTools({ signal }).catch(overshadowed)
+  if (listedSinceTheGuess && server.client === client) server.tools = listedSinceTheGuess
+  const known = find()
+  return known ? schemaOf(known) : toolNames(server, tool)
+}
+
 const renewTimeoutOnProgress = () => {}
 const failure = (text: string) => ({ output: [{ type: 'text' as const, text }], isError: true })
 
@@ -393,6 +426,11 @@ export default async function mcp(host: ExtensionHost) {
     }
   }
 
+  async function hintFor(name: string, tool: string, signal: AbortSignal | undefined) {
+    const server = servers.get(name)
+    return server?.client ? toolHint(server, server.client, tool, signal) : undefined
+  }
+
   host.implement(Mcp, {
     call: (server, tool, args, options) => call(server, tool, args ?? {}, options?.signal),
   })
@@ -429,14 +467,20 @@ export default async function mcp(host: ExtensionHost) {
                     output: [{ type: 'text', text: listing(await connected(name), match) }],
                   }
                 const result = await call(name, tool, args ?? {}, context.abortSignal)
-                return { output: toLlmContent(result), isError: result.isError === true }
+                const output = toLlmContent(result)
+                if (result.isError !== true) return { output, isError: false }
+                const hint = await hintFor(name, tool, context.abortSignal)
+                return {
+                  output: hint ? [...output, { type: 'text' as const, text: hint }] : output,
+                  isError: true,
+                }
               } catch (error) {
-                const known = servers.get(name)?.tools.find((entry) => entry.name === tool)
+                const hint =
+                  tool && error instanceof Error && error.cause instanceof McpError
+                    ? await hintFor(name, tool, context.abortSignal)
+                    : undefined
                 return failure(
-                  (error instanceof Error ? error.message : String(error)) +
-                    (error instanceof Error && error.cause instanceof McpError && known
-                      ? `\n${schemaOf(known)}`
-                      : ''),
+                  `${error instanceof Error ? error.message : String(error)}${hint ? `\n${hint}` : ''}`,
                 )
               }
             },

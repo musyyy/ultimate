@@ -56,7 +56,7 @@ export type Fallback = {
 
 /**
  * A login or logout of model provider `provider` completed through Ultimate; react to it to drop what you knew about
- * that provider's credentials (health resets its record to unknown).
+ * that provider's credentials (setup checks again).
  */
 export const LoginChanged = defineEvent<{ provider: string }>('models.login-changed')
 
@@ -77,6 +77,7 @@ export type FamilyView = {
   /** `provider/id`; unset for a default family that follows Pi's default model (`follows`). */
   model?: string
   thinking?: ModelThinkingLevel
+  fast?: boolean
   /** Pi's default model and thinking, which a default family without its own runs. */
   follows?: string
   followsThinking?: ModelThinkingLevel
@@ -119,7 +120,7 @@ export type FamiliesView = {
 export const FamiliesAction = actionRef<null, FamiliesView>('models', 'families')
 
 export type SaveFamilies = {
-  families: Record<string, { model?: string; thinking?: ModelThinkingLevel; color: string }>
+  families: Record<string, Pick<FamilyView, 'model' | 'thinking' | 'color' | 'fast'>>
   /** Which family each feature (`summaries`, `preview`) runs on; agents keep theirs in their definitions. */
   assign: Record<string, string>
   /** Features whose user-settings pin (`summaryModel`, `instance.model`) a family replaces. */

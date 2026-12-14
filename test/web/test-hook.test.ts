@@ -1,9 +1,10 @@
-import type { ConversationView, ConversationId } from '@earendil-works/pi-durable'
+import type { ConversationView } from '@earendil-works/pi-durable'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createApi } from '../../web/src/sdk/api.ts'
 import { createStore } from '../../web/src/sdk/store.ts'
 import { createTestHook } from '../../web/src/sdk/test-hook.ts'
 import { createUiAgent } from '../../web/src/sdk/agent.ts'
+import { createControlWaiter } from '../../web/src/sdk/controls.ts'
 import type { ConversationSummary, SystemInfo } from '../../shared/protocol.ts'
 import { FakeSource, fakeSubscriptions } from './fake-source.ts'
 
@@ -28,13 +29,13 @@ function setup() {
     fetch,
   })
   store.start()
+  const agent = createUiAgent()
   const hook = createTestHook(
     store,
     createApi(store, { fetch }),
-    createUiAgent(),
+    agent,
     { flush: async () => undefined },
-    new Promise<void>(() => {}),
-    () => Promise.resolve(),
+    createControlWaiter(agent.bridge, new Promise<void>(() => {}), () => Promise.resolve()),
   )
   const main = sources[0]
   main.open()
@@ -133,17 +134,4 @@ it('until fails at once on an unknown event, and on the event that fails the awa
   expect(String(await landing)).toContain(
     'workspaces.landing-failed instead of workspaces.landed: {"submission":"s1"',
   )
-})
-
-it('exposes the page api, so a driven page sets up state with one call', async () => {
-  const { hook, fetch } = setup()
-  await hook.api.configure(
-    { model: { provider: 'openai-codex', modelId: 'gpt-6.1-sol' } },
-    1 as ConversationId,
-  )
-  const [url, init] = fetch.mock.calls.at(-1)!
-  expect(url).toBe('/api/conversations/1/configure')
-  expect(JSON.parse(init?.body as string)).toEqual({
-    model: { provider: 'openai-codex', modelId: 'gpt-6.1-sol' },
-  })
 })

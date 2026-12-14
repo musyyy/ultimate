@@ -1,3 +1,4 @@
+import { meansNone } from '../../../lib/errors.shared.ts'
 import { parseConversationId } from '../../../lib/ids.shared.ts'
 import type { ConversationId, EntryId } from '@earendil-works/pi-durable'
 import type {
@@ -7,6 +8,7 @@ import type {
   CreateConversationResponse,
   EmptyResponse,
   HistoryResponse,
+  RestartRequest,
   ExtensionActionRequest,
   ExtensionActionResponse,
   SubmitRequest,
@@ -14,7 +16,7 @@ import type {
   UiUpdateRequest,
   UiUpdateResponse,
 } from '../../../shared/protocol.ts'
-import { SOURCE_HEADER } from '../../../shared/protocol.ts'
+import { SOURCE_HEADER, ZONE_HEADER } from '../../../shared/protocol.ts'
 import { writerNow } from './writer.ts'
 import type { UiWho } from './writer.ts'
 import type { ActionRef } from '../../../shared/extension-api.ts'
@@ -92,6 +94,7 @@ async function postJson<T>(
     headers: {
       'Content-Type': 'application/json',
       [SOURCE_HEADER]: who,
+      [ZONE_HEADER]: Intl.DateTimeFormat().resolvedOptions().timeZone,
     },
     body: JSON.stringify(body),
 
@@ -99,7 +102,7 @@ async function postJson<T>(
     signal,
   })
   if (!response.ok) {
-    const data: unknown = await response.json().catch(() => ({}))
+    const data: unknown = await response.json().catch(meansNone)
     const error =
       data && typeof data === 'object' && 'error' in data && typeof data.error === 'string'
         ? data.error
@@ -218,7 +221,7 @@ export function createApi(store: Store, options: { fetch?: typeof fetch } = {}) 
       post<CompactResponse>(conversation(id, 'compact'), { instructions }),
     createConversation: (create: CreateConversationRequest = {}) =>
       post<CreateConversationResponse>('/api/conversations', create),
-    restart: () => post<unknown>('/api/restart'),
+    restart: (restart: RestartRequest = {}) => post<unknown>('/api/restart', restart),
 
     action: async <Args, Result>(
       ref: ActionRef<Args, Result>,

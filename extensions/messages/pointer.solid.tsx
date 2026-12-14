@@ -4,7 +4,7 @@ import { Show, createMemo } from 'solid-js'
 import { Button } from '@/components/ui/button.solid.tsx'
 import { Card, ROOT, cn, useConversation, useDocOf } from '@/sdk/solid'
 import { openMessage, useAccentOf } from './card-parts.solid.tsx'
-import { openQuestion } from './data.web.ts'
+import { closedWord, openQuestion } from './data.web.ts'
 import { AnsweredEntry, AskedEntry } from './entries.shared.ts'
 import { MessagesDoc } from './refs.ts'
 import type { QuestionNotice } from './refs.ts'
@@ -21,27 +21,33 @@ export function QuestionPointer(props: { entry: EntryRecord }) {
 function Pointer(props: { asked: QuestionNotice }) {
   const conversation = useConversation()
   const log = useDocOf(() => ROOT, MessagesDoc)
-  const outcome = createMemo(
-    () =>
-      conversation()
-        .entries.filter((candidate) => AnsweredEntry.is(candidate))
-        .find((entry) => entry.data.message === props.asked.message)?.data,
-  )
+  const outcome = createMemo(() => {
+    const id = props.asked.message
+    const entry = conversation().entries.findLast(
+      (e) => AnsweredEntry.is(e) && e.data.message === id,
+    )
+    return AnsweredEntry.is(entry) ? entry.data : undefined
+  })
+  const message = () => log()?.messages.find((item) => item.id === props.asked.message)
   const open = () => {
-    const message = log()?.messages.find((item) => item.id === props.asked.message)
-    return !outcome() && !!message && openQuestion(message)
+    const asked = message()
+    return !outcome() && !!asked && openQuestion(asked)
   }
   const accent = useAccentOf(() => props.asked.from)
   const state = () => {
     const result = outcome()
-    if (!result) return undefined
-    return `${result.dismissed ? 'dismissed' : 'answered'}${result.via ? ' for you' : ''}`
+    const asked = message()
+    if (asked?.state === 'answered')
+      return result?.via && !result.dismissed ? 'answered for you' : 'answered'
+    if (result)
+      return `${result.dismissed ? 'dismissed' : 'answered'}${result.via ? ' for you' : ''}`
+    return asked && (closedWord(asked) ?? (asked.state === 'dismissed' ? 'dismissed' : undefined))
   }
   const text = () =>
-    outcome() ? (outcome()?.dismissed ? undefined : outcome()?.summary) : props.asked.summary
+    state() ? (message()?.questions?.[0]?.text ?? outcome()?.summary) : props.asked.summary
   return (
     <Card attention={open()} data-message-pointer={props.asked.message}>
-      <header class="flex min-w-0 items-center gap-2 px-3 py-2 font-mono text-[11px] text-muted-foreground">
+      <header class="flex min-w-0 items-center gap-2 px-3 py-2 font-mono text-[0.6875rem] text-muted-foreground">
         <MessageCircleQuestion
           class={cn(
             'size-3.5 shrink-0',
@@ -55,7 +61,7 @@ function Pointer(props: { asked: QuestionNotice }) {
         </span>
         <Button
           aria-label={`Open question ${props.asked.message} from #${props.asked.from}`}
-          class="h-auto min-w-0 flex-1 justify-start gap-2 p-0 text-left text-[11px] font-normal hover:text-foreground"
+          class="h-auto min-w-0 flex-1 justify-start gap-2 p-0 text-left text-[0.6875rem] font-normal hover:text-foreground"
           onClick={() =>
             openMessage(props.asked.from, props.asked.call ? { call: props.asked.call } : undefined)
           }
@@ -63,7 +69,10 @@ function Pointer(props: { asked: QuestionNotice }) {
           variant={null}
         >
           <Show when={state()}>
-            <span class="shrink-0">{state()}</span>
+            <span class="shrink-0">
+              {state() === 'replaced' ? 'superseded' : state()}
+              {text() && ' ·'}
+            </span>
           </Show>
           <Show when={text()}>
             <span class="min-w-0 flex-1 truncate">{text()}</span>

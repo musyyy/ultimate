@@ -17,12 +17,15 @@ only: never edit `~/.ultimate/settings.json` for it, since every other preview s
 
 To try a different model, set it the way a user would: an agent definition or a project setting in the checkout,
 or the composer's model picker in the preview. Logins are read from `~/.pi/agent` and Claude Code's own login, never
-copied; do not copy `auth.json`, credentials or secrets anywhere.
+copied; do not copy `auth.json`, credentials or secrets anywhere. To try a provider that needs a `models.json`
+entry, edit the preview's own copy at `<home>/user/.pi/agent/models.json` and refresh models in the preview; the
+user's file stays untouched.
 
 ## Only when the test needs the process: a scratch server
 
 A preview has no supervisor, so it cannot restart. For restart, a core swap or other process-level behaviour, run
-the scratch server from `docs/running.md` in the background instead, from the branch's worktree:
+the scratch server from `docs/running.md` in the background instead, from the branch's worktree. It shares the
+real `~/.pi/agent`, so never test a `models.json` or provider change there:
 
 ```bash
 H=$(mktemp -d /tmp/ultimate-smoke-XXXX)
@@ -63,7 +66,7 @@ sqlite3 -readonly <home>/trace.sqlite \
 # the conversation's model and its usage document (pi.agent, pi.usage)
 sqlite3 -readonly <home>/state.sqlite "select d.kind, r.content from documents d
   join document_revisions r on r.document_id = d.id
-  where d.owner_id = <id> and d.kind in ('\"pi.agent\"', '\"pi.usage\"') order by r.seq desc"
+  where d.owner_id = <id> and d.kind in ('pi.agent', 'pi.usage') order by r.seq desc"
 ```
 
 `pi.agent.model` is the model that actually ran. `pi.usage` has its tokens, cache reads and writes, and cost. The

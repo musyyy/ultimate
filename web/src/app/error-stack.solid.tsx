@@ -1,6 +1,6 @@
 import { Puzzle } from '@lucide/solid'
 import { Portal } from '@solidjs/web'
-import { For } from 'solid-js'
+import { createRoot, createSignal, For, Show } from 'solid-js'
 import { errorMessage, ErrorReport, useExtensions, useSystem } from '../sdk/hooks.ts'
 import { useProvided } from '../sdk/contribution.solid.tsx'
 import { ErrorCard } from './error-card.solid.tsx'
@@ -30,6 +30,7 @@ function StackedErrorCard(props: {
   extension: string
   footer: string
   error: string
+  dismiss: () => void
   context?: string
   stack?: string
 }) {
@@ -39,11 +40,12 @@ function StackedErrorCard(props: {
       <ReportedErrorCard
         class="border-none bg-transparent"
         context={props.context}
+        dismiss={props.dismiss}
         error={props.error}
         extension={props.extension}
         stack={props.stack}
       />
-      <div class="flex items-center gap-1.5 px-2.5 pb-2 font-mono text-[10.5px] text-muted-foreground/80">
+      <div class="flex items-center gap-1.5 px-2.5 pb-2 font-mono text-[0.6563rem] text-muted-foreground/80">
         <Puzzle aria-hidden="true" class="size-3" />
         {extensionPath(system(), props.extension)} · {props.footer}
       </div>
@@ -51,9 +53,17 @@ function StackedErrorCard(props: {
   )
 }
 
+const [dismissed, setDismissed] = createRoot(() => createSignal<Record<string, string>>({}))
+const isDismissed = (extension: string, error: string) => dismissed()[extension] === error
+const dismiss = (extension: string, error: string) =>
+  setDismissed((current) => ({ ...current, [extension]: error }))
+
 export function ExtensionErrors(props: { stack: HTMLElement }) {
   const extensions = useExtensions()
-  const failed = () => extensions().filter((record) => record.error !== undefined)
+  const failed = () =>
+    extensions().filter(
+      (record) => record.error !== undefined && !isDismissed(record.name, record.error),
+    )
   return (
     <div class="pointer-events-none fixed top-[calc(env(safe-area-inset-top)+6rem)] right-3 z-40 flex w-96 max-w-[calc(100vw-1.5rem)] flex-col gap-2">
       <For each={failed()} keyed={(record) => record.name}>
@@ -64,6 +74,7 @@ export function ExtensionErrors(props: { stack: HTMLElement }) {
                 ? 'the web facet did not reload; the previous version is still running'
                 : 'the web facet did not load'
             }
+            dismiss={() => dismiss(record().name, record().error ?? '')}
             error={record().error ?? ''}
             extension={record().name}
             footer={record().extension ? 'previous version still running' : 'not loaded'}
@@ -81,14 +92,18 @@ export function StackedFailure(props: {
   error: unknown
   trace?: string
 }) {
+  const error = () => errorMessage(props.error)
   return (
-    <Portal mount={props.stack}>
-      <StackedErrorCard
-        error={errorMessage(props.error)}
-        extension={props.extension}
-        footer="a component threw"
-        stack={props.trace ?? stackFrames(props.error)}
-      />
-    </Portal>
+    <Show when={!isDismissed(props.extension, error())}>
+      <Portal mount={props.stack}>
+        <StackedErrorCard
+          dismiss={() => dismiss(props.extension, error())}
+          error={error()}
+          extension={props.extension}
+          footer="a component threw"
+          stack={props.trace ?? stackFrames(props.error)}
+        />
+      </Portal>
+    </Show>
   )
 }
